@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   unit-test:
-    uses: ./.github/workflows/go.yml
+    uses: $/.github/workflows/go.yml
     permissions:
       contents: read
       id-token: write
@@ -59,7 +59,7 @@ jobs:
           IMAGE_TAG: ${{ needs.extract-image-info.outputs.imageTag }}
   integration-tests:
     needs: [extract-image-info, check-image-public]
-    uses: ./.github/workflows/integ.yml
+    uses: $/.github/workflows/integ.yml
     with:
       imageRepo: ${{ needs.extract-image-info.outputs.imageRepo }}
       imageTagAmd64: ${{ needs.extract-image-info.outputs.imageTag }}
