@@ -594,3 +594,51 @@ Check no newer release is published, Point the alias tags at the tested image, R
 	expect_eq "$(yq_step $job "$check" '.env.ALIAS_TAGS')" '${{ steps.tags.outputs.aliasTags }}'
 	expect_eq "$(yq_step $job "$check" '.env.PREVIOUS_DIGESTS')" '${{ needs.publish-alias-tags.outputs.previousDigests }}'
 }
+
+# --- bump-manifest-pr ------------------------------------------------------------------------------------------------
+
+@test "bump-manifest-pr: real runs only, no environment, and only the write permissions a pull request needs" {
+	local job=bump-manifest-pr
+	expect_eq "$(yq_job $job '.needs | join(" ")')" "build publish-version-tags verify-alias-tags"
+	# yq drops comments, so the guard comment is matched in the job's text.
+	expect_eq "$(count_matching "$(job_block "$RELEASE" $job)" "^    # Keep this guard in any future \`if:\`\\.$")" 1
+	expect_eq "$(yq_job $job '.if')" "github.repository == 'aws/secrets-store-csi-driver-provider-aws' && !inputs.practice"
+	expect_eq "$(yq_job $job 'has("environment")')" false
+	expect_eq "$(yq_job $job '.permissions | to_entries | map(.key + ": " + .value) | join(", ")')" \
+		"contents: write, pull-requests: write"
+	expect_eq "$(yq_job $job '.["runs-on"]')" ubuntu-24.04
+	expect_eq "$(yq_job $job '.["timeout-minutes"]')" 10
+}
+
+@test "bump-manifest-pr: checks out main with full history, and only the open-pr step gets the token" {
+	local job=bump-manifest-pr edit="Point the install manifest at the new version" open="Open the pull request" step
+	expect_eq "$(yq_job $job '[.steps[].name] | join(", ")')" "Harden Runner, Checkout, $edit, $open"
+	expect_eq "$(yq_step $job Checkout '.with | to_entries | map(.key + ": " + (.value | tostring)) | join(", ")')" \
+		"ref: main, persist-credentials: false, fetch-depth: 0"
+	expect_eq "$(yq_step $job "$edit" '.run')" "bash .github/scripts/bump-manifest.sh edit"
+	expect_eq "$(yq_step $job "$edit" '.env | keys | join(" ")')" "PUBLIC_REPO PRACTICE VERSION DIGEST"
+	expect_eq "$(yq_step $job "$edit" '.env.DIGEST')" '${{ needs.build.outputs.digest }}'
+	expect_eq "$(yq_step $job "$open" '.if')" "steps.edit.outputs.changed == 'true'"
+	expect_eq "$(yq_step $job "$open" '.run')" "bash .github/scripts/bump-manifest.sh open-pr"
+	expect_eq "$(yq_step $job "$open" '.env | keys | join(" ")')" "GH_TOKEN PUBLIC_REPO PRACTICE VERSION"
+	expect_eq "$(yq_step $job "$open" '.env.GH_TOKEN')" '${{ github.token }}'
+	# No other key or value in the job names a token or a secret.
+	expect_eq "$(yq_job $job '[.. | select(tag == "!!map") | keys | .[] | select(test("GH_TOKEN|GITHUB_TOKEN"))] | length')" 1
+	expect_eq "$(yq_job $job '[.. | select(tag == "!!str") | select(test("github\\.token|GITHUB_TOKEN|secrets\\."))] | length')" 1
+	# Both steps read the repo publish-version-tags wrote to, and the practice flag check_target needs.
+	for step in "$edit" "$open"; do
+		expect_eq "$(yq_step $job "$step" '.env.PUBLIC_REPO')" '${{ needs.publish-version-tags.outputs.publicRepo }}'
+		expect_eq "$(yq_step $job "$step" '.env.PRACTICE')" '${{ inputs.practice }}'
+	done
+}
+
+@test "nothing in the release workflow or its scripts merges a pull request" {
+	local file hits
+	for file in "$RELEASE" "$SCRIPTS_DIR"/*.sh; do
+		hits=$(grep -v '^ *#' "$file" | grep -niE 'gh +pr +merge|gh +api .*merge|--auto|--admin|auto-?merge|merge_method|/merges|mergePullRequest' || true)
+		if [[ -n "$hits" ]]; then
+			printf '%s:\n%s\n' "$file" "$hits"
+			return 1
+		fi
+	done
+}
