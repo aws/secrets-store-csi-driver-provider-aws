@@ -11,6 +11,7 @@
 load test_helper
 
 RELEASE="$REAL_REPO/.github/workflows/release.yml"
+CHART_RELEASE="$REAL_REPO/.github/workflows/release-chart.yml"
 
 setup() {
 	common_setup
@@ -142,6 +143,15 @@ YAML
 		return 1
 	fi
 	job_ids "$RELEASE" | grep -qxF publish-version-tags
+}
+
+@test "release-chart.yml: every needs.<job>.outputs reference names a job in that job's own needs" {
+	run check_direct_needs "$CHART_RELEASE"
+	expect_status 0
+	expect_eq "$output" ""
+	# Not vacuous: the parser finds the jobs that read extract-image-info's outputs.
+	job_ids "$CHART_RELEASE" | grep -qxF check-image-public
+	job_ids "$CHART_RELEASE" | grep -qxF integration-tests
 }
 
 # --- publish-version-tags --------------------------------------------------------------------------------------------
@@ -638,6 +648,60 @@ Check no newer release is published, Point the alias tags at the tested image, R
 		hits=$(grep -v '^ *#' "$file" | grep -niE 'gh +pr +merge|gh +api .*merge|--auto|--admin|auto-?merge|merge_method|/merges|mergePullRequest' || true)
 		if [[ -n "$hits" ]]; then
 			printf '%s:\n%s\n' "$file" "$hits"
+			return 1
+		fi
+	done
+}
+
+# --- release-chart.yml: check-image-public ---------------------------------------------------------------------------
+
+# yq_chart_job <job id> <yq expression> : yq_job for release-chart.yml.
+yq_chart_job() { JOB=$1 yq "explode(.) | .jobs[strenv(JOB)] | $2" "$CHART_RELEASE"; }
+
+# yq_chart_step <job id> <step name> <yq expression> : the expression's result for the one step of that job with
+# that name (prints nothing if the name is not there exactly once).
+yq_chart_step() {
+	JOB=$1 STEP=$2 yq "explode(.) | [.jobs[strenv(JOB)].steps[] | select(.name == strenv(STEP))] |
+		select(length == 1) | .[0] | $3" "$CHART_RELEASE"
+}
+
+@test "check-image-public: reads only, hardens the runner first, and checks extract-image-info's repo and tag" {
+	local job=check-image-public check="Check the image is public"
+	expect_eq "$(yq_chart_job $job '.needs | join(" ")')" "extract-image-info"
+	expect_eq "$(yq_chart_job $job '.permissions | to_entries | map(.key + ": " + .value) | join(", ")')" "contents: read"
+	expect_eq "$(yq_chart_job $job '.["runs-on"]')" ubuntu-24.04
+	expect_eq "$(yq_chart_job $job '[.steps[].name] | join(", ")')" "Harden Runner, Checkout, Install crane, $check"
+	expect_eq "$(yq_chart_step $job Checkout '.with["persist-credentials"]')" false
+	expect_eq "$(yq_chart_step $job "Install crane" '.run')" "bash .github/scripts/install-crane.sh"
+	expect_eq "$(yq_chart_step $job "$check" '.run')" "bash .github/scripts/chart-image-public.sh"
+	expect_eq "$(yq_chart_step $job "$check" '.env | keys | join(" ")')" "IMAGE_REPO IMAGE_TAG"
+	expect_eq "$(yq_chart_step $job "$check" '.env.IMAGE_REPO')" '${{ needs.extract-image-info.outputs.imageRepo }}'
+	expect_eq "$(yq_chart_step $job "$check" '.env.IMAGE_TAG')" '${{ needs.extract-image-info.outputs.imageTag }}'
+	run check_no_credential_path "$CHART_RELEASE" $job
+	expect_status 0
+	expect_eq "$output" ""
+}
+
+@test "check-image-public: the integration tests and the chart release both wait for it" {
+	expect_eq "$(yq_chart_job release '.needs | join(" ")')" "unit-test integration-tests check-image-public"
+	expect_eq "$(yq_chart_job integration-tests '.needs | join(" ")')" "extract-image-info check-image-public"
+}
+
+@test "release-scripts.yml runs these tests when a workflow or file they read changes" {
+	local patterns file pattern found
+	patterns=$(awk '/paths: &paths$/ { inside = 1; next } inside && !/^      - / { exit }
+		inside { sub(/^      - /, ""); gsub(/'\''/, ""); print }' "$REAL_REPO/.github/workflows/release-scripts.yml")
+	for file in .github/workflows/release.yml .github/workflows/release-chart.yml .github/workflows/integ.yml \
+		.github/scripts/chart-image-public.sh deployment/aws-provider-installer.yaml "$CHART_DIR/values.yaml"; do
+		found=0
+		while IFS= read -r pattern; do
+			# shellcheck disable=SC2053 # the pattern is a glob on purpose
+			if [[ "$file" == $pattern ]]; then
+				found=1
+			fi
+		done <<<"$patterns"
+		if ((found == 0)); then
+			echo "release-scripts.yml's paths miss $file"
 			return 1
 		fi
 	done
