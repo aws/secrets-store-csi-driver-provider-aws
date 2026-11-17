@@ -81,9 +81,6 @@ step_block() {
 	'
 }
 
-# Line number of a step within a job block, or nothing.
-step_line() { printf '%s\n' "$1" | grep -nxF "      - name: $2" | cut -d: -f1; }
-
 # count_matching <text> <extended regex> : the number of lines of text matching it.
 count_matching() { printf '%s\n' "$1" | grep -cE -- "$2" || true; }
 
@@ -197,32 +194,36 @@ YAML
 }
 
 @test "publish-version-tags: the pre-check runs before the copy, and both after the credential checks" {
-	local block tags accounts crane creds pull noenv precheck copy cleanup
-	block=$(job_block "$RELEASE" publish-version-tags)
-	tags=$(step_line "$block" "Work out the public tags")
-	accounts=$(step_line "$block" "Check the role ARNs")
-	crane=$(step_line "$block" "Install crane")
-	creds=$(step_line "$block" "Get AWS credentials")
-	pull=$(step_line "$block" "Get the staging pull credentials")
-	noenv=$(step_line "$block" "Check no AWS keys reached the job environment")
-	precheck=$(step_line "$block" "Check the version tags are free")
-	copy=$(step_line "$block" "Copy the tested image to the version tags")
-	cleanup=$(step_line "$block" "Remove any registry logins left behind")
-	if ! ((tags < accounts && accounts < crane && crane < creds && creds < pull && pull < noenv &&
-		noenv < precheck && precheck < copy && copy < cleanup)); then
-		echo "order: tags $tags, accounts $accounts, crane $crane, creds $creds, pull $pull, no-env $noenv, precheck $precheck, copy $copy, cleanup $cleanup"
-		return 1
-	fi
-	# crane is installed before any AWS credentials exist, so that step gets none.
-	step_block "$block" "Install crane" | grep -qxF '        run: bash .github/scripts/install-crane.sh'
-	expect_eq "$(count_matching "$(step_block "$block" "Install crane")" 'steps\.aws\.outputs|^        env:')" 0
-	step_block "$block" "Check the version tags are free" |
-		grep -qxF '        run: bash .github/scripts/publish-image.sh precheck-version-tags'
-	step_block "$block" "Copy the tested image to the version tags" |
-		grep -qxF '        run: bash .github/scripts/publish-image.sh copy-version-tags'
-	# No other step writes to the public repo (comment lines aside).
+	local job=publish-version-tags block
+	block=$(job_block "$RELEASE" $job)
+	expect_eq "$(yq_job $job '[.steps[].name] | join(", ")')" \
+		"Harden Runner, Checkout, Work out the public tags, Check the role ARNs, Install crane, Install cosign, Get AWS credentials, Get the staging pull credentials, Check no AWS keys reached the job environment, Check the version tags are free, Copy the tested image to the version tags, Sign the tested image, Remove any registry logins left behind"
+	# crane and cosign are installed before any AWS credentials exist, so those steps get none.
+	expect_eq "$(yq_step $job "Install crane" 'keys | join(" ")')" "name run"
+	expect_eq "$(yq_step $job "Install crane" '.run')" "bash .github/scripts/install-crane.sh"
+	expect_eq "$(yq_step $job "Install cosign" 'keys | join(" ")')" "name run"
+	expect_eq "$(yq_step $job "Install cosign" '.run')" "bash .github/scripts/sign-image.sh install-cosign"
+	expect_eq "$(yq_step $job "Check the version tags are free" '.run')" \
+		"bash .github/scripts/publish-image.sh precheck-version-tags"
+	expect_eq "$(yq_step $job "Copy the tested image to the version tags" '.run')" \
+		"bash .github/scripts/publish-image.sh copy-version-tags"
+	expect_eq "$(yq_step $job "Sign the tested image" '.run')" "bash .github/scripts/sign-image.sh sign"
+	# No other step writes to the public repo (comment lines aside): the copy, and the signature next to it.
 	expect_eq "$(printf '%s\n' "$block" | grep -v '^ *#' |
-		grep -cE 'copy-version-tags|crane (copy|tag|push|mutate|append|delete)|docker (image )?push|ecr-public (put-image|batch-delete-image)' || true)" 1
+		grep -cE 'copy-version-tags|sign-image\.sh sign|cosign (sign|attest|attach|copy)|crane (copy|tag|push|mutate|append|delete)|docker (image )?push|ecr-public (put-image|batch-delete-image)' || true)" 2
+}
+
+@test "publish-version-tags: the sign step signs build's digest in vars.PUBLIC_REPO with the publish role's keys" {
+	local job=publish-version-tags sign="Sign the tested image"
+	# Exactly these inputs: GitHub sets GITHUB_WORKFLOW_REF and the id-token request variables itself.
+	expect_eq "$(yq_step $job "$sign" '.env | keys | join(" ")')" \
+		"AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN PUBLIC_REPO PRACTICE DIGEST"
+	expect_eq "$(yq_step $job "$sign" '.env.DIGEST')" '${{ needs.build.outputs.digest }}'
+	expect_eq "$(yq_step $job "$sign" '.env.PUBLIC_REPO')" '${{ vars.PUBLIC_REPO }}'
+	expect_eq "$(yq_step $job "$sign" '.env.PRACTICE')" '${{ inputs.practice }}'
+	expect_eq "$(yq_step $job "$sign" '.env.AWS_ACCESS_KEY_ID')" '${{ steps.aws.outputs.aws-access-key-id }}'
+	expect_eq "$(yq_step $job "$sign" '.env.AWS_SECRET_ACCESS_KEY')" '${{ steps.aws.outputs.aws-secret-access-key }}'
+	expect_eq "$(yq_step $job "$sign" '.env.AWS_SESSION_TOKEN')" '${{ steps.aws.outputs.aws-session-token }}'
 }
 
 @test "publish-version-tags: the credentials step uses the publish role and keeps keys out of the job env" {
@@ -255,8 +256,9 @@ YAML
 	expect_eq "$(grep -cE 'sts assume-role|role-chaining' "$RELEASE" || true)" 0
 }
 
-@test "publish-version-tags: both publish steps take the digest from build, and only the copy step gets the publish keys" {
+@test "publish-version-tags: both publish steps take the digest from build, and only the copy and sign steps get the publish keys" {
 	local job=publish-version-tags check="Check the version tags are free" copy="Copy the tested image to the version tags"
+	local sign="Sign the tested image"
 	expect_eq "$(yq_step $job "$check" '.env.DIGEST')" '${{ needs.build.outputs.digest }}'
 	expect_eq "$(yq_step $job "$copy" '.env.DIGEST')" '${{ needs.build.outputs.digest }}'
 	# The check step reads anonymously, so it gets these and nothing else.
@@ -265,8 +267,12 @@ YAML
 	expect_eq "$(yq_step $job "$copy" '.env.AWS_SECRET_ACCESS_KEY')" '${{ steps.aws.outputs.aws-secret-access-key }}'
 	expect_eq "$(yq_step $job "$copy" '.env.AWS_SESSION_TOKEN')" '${{ steps.aws.outputs.aws-session-token }}'
 	expect_eq "$(yq_step $job "$copy" '.env.IMAGE_REPO')" '${{ needs.build.outputs.imageRepo }}'
-	# The copy step's 3 keys are the only reads of the publish login in the job.
-	expect_eq "$(publish_key_reads $job)" 3
+	# The sign step logs in with the same keys to push the signature next to the image.
+	expect_eq "$(yq_step $job "$sign" '.env.AWS_ACCESS_KEY_ID')" '${{ steps.aws.outputs.aws-access-key-id }}'
+	expect_eq "$(yq_step $job "$sign" '.env.AWS_SECRET_ACCESS_KEY')" '${{ steps.aws.outputs.aws-secret-access-key }}'
+	expect_eq "$(yq_step $job "$sign" '.env.AWS_SESSION_TOKEN')" '${{ steps.aws.outputs.aws-session-token }}'
+	# The copy and sign steps' 3 keys each are the only reads of the publish login in the job.
+	expect_eq "$(publish_key_reads $job)" 6
 }
 
 @test "release.yml: no job or step env gets the publish account" {
@@ -587,9 +593,9 @@ Check no newer release is published, Point the alias tags at the tested image, R
 	expect_eq "$(yq_job $job '.if')" "github.repository == 'aws/secrets-store-csi-driver-provider-aws'"
 	expect_eq "$(yq_job $job '.permissions | to_entries | map(.key + ": " + .value) | join(", ")')" "contents: read"
 	expect_eq "$(yq_job $job '.["runs-on"]')" ubuntu-24.04
-	expect_eq "$(yq_job $job '.["timeout-minutes"]')" 20
+	expect_eq "$(yq_job $job '.["timeout-minutes"]')" 30
 	expect_eq "$(yq_job $job '[.steps[].name] | join(", ")')" \
-		"Harden Runner, Checkout, Work out the public tags, Install crane, Check the alias tags anonymously"
+		"Harden Runner, Checkout, Work out the public tags, Install crane, Check the alias tags anonymously, Install cosign, Check the signature anonymously"
 	expect_eq "$(yq_step $job Checkout '.with["persist-credentials"]')" false
 	expect_eq "$(yq_step $job "Install crane" 'keys | join(" ")')" "name run"
 	expect_eq "$(yq_step $job "Install crane" '.run')" "bash .github/scripts/install-crane.sh"
@@ -603,6 +609,20 @@ Check no newer release is published, Point the alias tags at the tested image, R
 	expect_eq "$(yq_step $job "$check" '.env.DIGEST')" '${{ needs.build.outputs.digest }}'
 	expect_eq "$(yq_step $job "$check" '.env.ALIAS_TAGS')" '${{ steps.tags.outputs.aliasTags }}'
 	expect_eq "$(yq_step $job "$check" '.env.PREVIOUS_DIGESTS')" '${{ needs.publish-alias-tags.outputs.previousDigests }}'
+}
+
+@test "verify-alias-tags: then checks build's digest's signature anonymously, after installing cosign" {
+	# The step order is checked in the test above.
+	local job=verify-alias-tags check="Check the signature anonymously"
+	expect_eq "$(yq_step $job "Install cosign" 'keys | join(" ")')" "name run"
+	expect_eq "$(yq_step $job "Install cosign" '.run')" "bash .github/scripts/sign-image.sh install-cosign"
+	expect_eq "$(yq_step $job "$check" '.run')" "bash .github/scripts/sign-image.sh verify"
+	# Exactly these inputs, and the metadata guard as the string 'true': no credentials and no registry override.
+	expect_eq "$(yq_step $job "$check" '.env | keys | join(" ")')" "AWS_EC2_METADATA_DISABLED PUBLIC_REPO PRACTICE DIGEST"
+	expect_eq "$(yq_step $job "$check" '.env.AWS_EC2_METADATA_DISABLED | tag + " " + .')" '!!str true'
+	expect_eq "$(yq_step $job "$check" '.env.PUBLIC_REPO')" '${{ needs.publish-version-tags.outputs.publicRepo }}'
+	expect_eq "$(yq_step $job "$check" '.env.PRACTICE')" '${{ inputs.practice }}'
+	expect_eq "$(yq_step $job "$check" '.env.DIGEST')" '${{ needs.build.outputs.digest }}'
 }
 
 # --- bump-manifest-pr ------------------------------------------------------------------------------------------------
