@@ -62,6 +62,13 @@ replay() {
 	exit 0
 }
 
+# The call ends with the CLI timeouts every script passes. Reads args (the arguments after the operation).
+timeouts_at_end() {
+	local n=${#args[@]}
+	((n >= 4)) && [[ "${args[n - 4]}" == --cli-read-timeout && "${args[n - 3]}" == 30 &&
+		"${args[n - 2]}" == --cli-connect-timeout && "${args[n - 1]}" == 10 ]]
+}
+
 # --- ecr-public --------------------------------------------------------------------------------------------------
 
 if [[ "${1:-}" == ecr-public ]]; then
@@ -70,10 +77,7 @@ if [[ "${1:-}" == ecr-public ]]; then
 	shift 2 || violation "unexpected call: $*"
 	args=("$@")
 	n=${#args[@]}
-	if ((n < 4)) || [[ "${args[n - 4]}" != --cli-read-timeout || "${args[n - 3]}" != 30 ||
-		"${args[n - 2]}" != --cli-connect-timeout || "${args[n - 1]}" != 10 ]]; then
-		violation "unexpected $service $operation arguments: ${args[*]:-}"
-	fi
+	timeouts_at_end || violation "unexpected $service $operation arguments: ${args[*]:-}"
 	echo "$service $operation ${args[*]:-} | retry=${AWS_RETRY_MODE:-},${AWS_MAX_ATTEMPTS:-}" >>"$FAKE_DIR/aws-public.calls"
 	case "$service $operation" in
 	"ecr-public describe-images")
@@ -97,12 +101,6 @@ operation=$2
 shift 2
 args=("$@")
 retry="retry=${AWS_RETRY_MODE:-},${AWS_MAX_ATTEMPTS:-}"
-
-timeouts_at_end() {
-	local n=${#args[@]}
-	((n >= 4)) && [[ "${args[n - 4]}" == --cli-read-timeout && "${args[n - 3]}" == 30 &&
-		"${args[n - 2]}" == --cli-connect-timeout && "${args[n - 1]}" == 10 ]]
-}
 
 case "$operation" in
 get-login-password)
@@ -154,25 +152,4 @@ describe-images | batch-get-image | put-image)
 esac
 
 echo "$logged | $retry" >>"$FAKE_DIR/aws.calls"
-echo "$key" >>"$FAKE_DIR/aws.keys"
-
-route=$(awk -v key="$key" '$1 == key { print $2 }' "$FAKE_DIR/aws.routes")
-[[ -n "$route" ]] || violation "no route for $key"
-calls=$(grep -cxF -- "$key" "$FAKE_DIR/aws.keys")
-IFS=, read -r -a replies <<<"$route"
-index=$((calls - 1))
-if ((index >= ${#replies[@]})); then
-	index=$((${#replies[@]} - 1))
-fi
-reply="$FAKE_DIR/aws/${replies[$index]}"
-
-[[ -f "$reply.out" || -f "$reply.exit" ]] || violation "missing reply ${replies[$index]}"
-if [[ -f "$reply.out" ]]; then
-	cat "$reply.out"
-fi
-if [[ -f "$reply.err" ]]; then
-	cat "$reply.err" >&2
-fi
-if [[ -f "$reply.exit" ]]; then
-	exit "$(cat "$reply.exit")"
-fi
+replay "$key"

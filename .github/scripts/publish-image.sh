@@ -2,7 +2,8 @@
 #
 # The Release workflow's steps that publish the tested image to ECR Public. One command per call:
 #
-#   no-env-credentials     fails if AWS keys are in the job environment (they must only come from step outputs)
+#   no-env-credentials     fails if AWS credentials, or a pointer to them, are in the job environment (they must
+#                          only come from step outputs)
 #   role-accounts          checks both role ARNs and writes publishAccountId and pullAccountId to $GITHUB_OUTPUT
 #   precheck-version-tags  reads all the version tags before anything is written; fails if any is on another digest
 #
@@ -19,6 +20,9 @@
 # None of these commands writes to a registry. Every version tag is read before anything is written: a tag on a
 # digest that this run did not put there stops the run.
 #
+# check_target, no-env-credentials, the input checks and the shared patterns come from registry-lib.sh;
+# staging-image.sh uses the same no-env-credentials and input checks.
+#
 # Bash 3.2 compatible: `set -e` is off inside functions called from `if`, `||` or `&&`, so every command's exit
 # status is tested by hand.
 
@@ -28,12 +32,8 @@ set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/registry-lib.sh"
 
 readonly ROLE_ARN_RE='^arn:aws:iam::([0-9]{12}):role/([A-Za-z0-9+=,.@_-]+/)*[A-Za-z0-9+=,.@_-]{1,64}$'
-readonly VERSION_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
-readonly REHEARSAL_RE='^rehearsal-[0-9]+$'
-readonly DIGEST_RE='^sha256:[0-9a-f]{64}$'
 readonly ACCOUNT_RE='^[0-9]{12}$'
 readonly PUBLIC_REGION=us-east-1 # where the CLI's ecr-public commands are used here
-readonly AWS_TIMEOUTS="--cli-read-timeout 30 --cli-connect-timeout 10"
 
 ok() { echo "✔ $*"; }
 fail() {
@@ -56,27 +56,7 @@ make_work_dir() {
 	work_dir=$(mktemp -d "${TMPDIR:-/tmp}/publish-image.XXXXXX") || fail "could not create a temp directory"
 }
 
-require() {
-	local name
-	for name in "$@"; do
-		if [[ -z "${!name:-}" ]]; then
-			fail "$name is not set"
-		fi
-	done
-}
-
 # --- inputs ------------------------------------------------------------------------------------------------------
-
-require_retries() {
-	require AWS_RETRY_MODE AWS_MAX_ATTEMPTS
-}
-
-require_digest() {
-	require DIGEST
-	if [[ ! "$DIGEST" =~ $DIGEST_RE ]]; then
-		fail "DIGEST $(printf '%q' "$DIGEST") is not sha256:<64 lowercase hex>"
-	fi
-}
 
 # Sets tag_list (an array) from VERSION_TAGS: <base> <base>-linux-amd64 <base>-linux-arm64, where <base> is
 # X.Y.Z in a real run and rehearsal-<run id> in a practice run.
@@ -121,16 +101,6 @@ ecr_public() {
 	return "$rc"
 }
 
-# The last call failed with this AWS error name (not just any failure).
-error_is() {
-	grep -qF "An error occurred ($1)" "$work_dir/err"
-}
-
-# Prints the last call's error output (AWS error text; no credentials) to stderr.
-show_error() {
-	sed 's/^/  /' "$work_dir/err" >&2 || true
-}
-
 # read_public_tag <tag> : sets tag_digest to the digest the tag points at in the public repo, or "" if the tag isn't
 # there. Any error other than "not found" fails: an error never means the tag is free.
 read_public_tag() {
@@ -153,20 +123,6 @@ read_public_tag() {
 }
 
 # --- commands ----------------------------------------------------------------------------------------------------
-
-cmd_no_env_credentials() {
-	local name found=0
-	for name in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN; do
-		if [[ -n "${!name+set}" ]]; then
-			echo "✘ $name is set in the job environment"
-			found=1
-		fi
-	done
-	if ((found == 1)); then
-		fail "AWS credentials must reach steps only through step outputs (check output-env-credentials)"
-	fi
-	ok "no AWS credentials in the job environment"
-}
 
 cmd_role_accounts() {
 	local publish_account

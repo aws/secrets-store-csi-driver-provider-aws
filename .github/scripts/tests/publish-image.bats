@@ -31,6 +31,7 @@ setup() {
 	export PRACTICE=true PUBLIC_REPO=$SANDBOX VERSION_TAGS="rehearsal-7 rehearsal-7-linux-amd64 rehearsal-7-linux-arm64"
 	export STAGING_PULL_ROLE_ARN=$PULL_ARN PUBLISH_ROLE_ARN=$PUBLISH_ARN
 	export PUBLISH_ACCOUNT_ID=$PUBLISH_ACCOUNT AWS_RETRY_MODE=standard AWS_MAX_ATTEMPTS=5
+	unset $CREDENTIAL_VARS
 	export AWS_ACCESS_KEY_ID=AKIAPUBLISHMARKER AWS_SECRET_ACCESS_KEY=SECRETPUBLISHMARKER
 	export AWS_SESSION_TOKEN=TOKENPUBLISHMARKER
 	export GITHUB_OUTPUT="$BATS_TEST_TMPDIR/github_output"
@@ -94,17 +95,17 @@ public_describes() { grep -c "^ecr-public describe-images " "$FAKE_DIR/aws-publi
 
 # --- no-env-credentials ------------------------------------------------------------------------------------------
 
-@test "no-env-credentials: passes with no AWS keys in the environment" {
-	unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+@test "no-env-credentials: passes with no AWS credentials in the environment" {
+	unset $CREDENTIAL_VARS
 	publish no-env-credentials
 	expect_status 0
 	has_line "✔ no AWS credentials in the job environment"
 }
 
-@test "no-env-credentials: each AWS key, even empty, fails" {
+@test "no-env-credentials: each AWS credential setting, even empty, fails" {
 	local name
-	for name in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN; do
-		unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+	for name in $CREDENTIAL_VARS; do
+		unset $CREDENTIAL_VARS
 		export "$name="
 		publish no-env-credentials
 		expect_status 1
@@ -199,6 +200,52 @@ ecr-public describe-images $PUBLIC_ARGS --image-ids imageTag=rehearsal-7-linux-a
 	done
 }
 
+@test "precheck: a real run with every X.Y.Z tag free passes" {
+	local tag
+	real_run
+	public_replies
+	for tag in $(tags); do
+		tag_route "$tag" absent
+	done
+	publish precheck-version-tags
+	expect_status 0
+	has_line "✔ target $PROD (real run, the production repo)"
+	has_line "✔ 3.1.5 is free"
+	has_line "✔ 3.1.5-linux-amd64 is free"
+	has_line "✔ 3.1.5-linux-arm64 is free"
+	has_line "✔ all version tags are free or already on $DIGEST"
+	expect_eq "$(public_describes)" 3
+}
+
+@test "precheck: a real run's tag on another digest says to release a new version" {
+	real_run
+	public_replies
+	tag_route 3.1.5 foreign
+	tag_route 3.1.5-linux-amd64 foreign
+	tag_route 3.1.5-linux-arm64 absent
+	publish precheck-version-tags
+	expect_status 1
+	has_line "✘ 3.1.5 already points at $OTHER_DIGEST, not $DIGEST"
+	has_line "✘ 3.1.5-linux-amd64 already points at $OTHER_DIGEST, not $DIGEST"
+	has_line "✘ nothing was written; a published version can't be replaced, so release a new version"
+	lacks_text "start a new practice run"
+}
+
+@test "precheck: a reply without exactly one image with a digest fails" {
+	local reply
+	for reply in '{"imageDetails": []}' \
+		'{"imageDetails": [{"imageDigest": "'"$DIGEST"'"}, {"imageDigest": "'"$OTHER_DIGEST"'"}]}' \
+		'{"imageDetails": [{"imageDigest": 5}]}' '{"imageDetails": [{"imageDigest": "sha256:1"}]}'; do
+		setup
+		aws_reply odd "$reply"
+		tag_route rehearsal-7 odd
+		publish precheck-version-tags
+		expect_status 1
+		has_line "✘ could not read rehearsal-7 in $SANDBOX (unexpected reply)"
+		lacks_text "free"
+	done
+}
+
 @test "precheck: any other error fails, never 'free'" {
 	aws_error denied AccessDeniedException DescribeImages "User is not authorized to perform ecr-public:DescribeImages"
 	tag_route rehearsal-7 denied
@@ -223,6 +270,48 @@ ecr-public describe-images $PUBLIC_ARGS --image-ids imageTag=rehearsal-7-linux-a
 	expect_status 1
 	has_line "✘ a real run must publish to $PROD, not $SANDBOX"
 	expect_eq "$(count_lines "$FAKE_DIR/order.log")" 0
+}
+
+@test "precheck: version tags of the wrong shape or mode are refused before any AWS call" {
+	local value
+	for value in "rehearsal-7 rehearsal-7-linux-amd64" "rehearsal-7 rehearsal-7-linux-arm64 rehearsal-7-linux-amd64" \
+		"rehearsal-7  rehearsal-7-linux-amd64 rehearsal-7-linux-arm64" \
+		"rehearsal-7 rehearsal-7-linux-amd64 rehearsal-7-linux-arm64 latest" \
+		"rehearsal-7-latest rehearsal-7-latest-linux-amd64 rehearsal-7-latest-linux-arm64"; do
+		setup
+		export VERSION_TAGS=$value
+		publish precheck-version-tags
+		expect_status 1
+		expect_eq "$(count_lines "$FAKE_DIR/order.log")" 0
+	done
+
+	setup
+	export VERSION_TAGS="3.1.5 3.1.5-linux-amd64 3.1.5-linux-arm64"
+	publish precheck-version-tags
+	expect_status 1
+	has_line "✘ practice run, but the version tags 3.1.5 3.1.5-linux-amd64 3.1.5-linux-arm64 are not rehearsal-<run id> tags"
+	expect_eq "$(count_lines "$FAKE_DIR/order.log")" 0
+
+	setup
+	real_run
+	export VERSION_TAGS="rehearsal-7 rehearsal-7-linux-amd64 rehearsal-7-linux-arm64"
+	publish precheck-version-tags
+	expect_status 1
+	has_line "✘ real run, but the version tags rehearsal-7 rehearsal-7-linux-amd64 rehearsal-7-linux-arm64 are not X.Y.Z tags"
+	expect_eq "$(count_lines "$FAKE_DIR/order.log")" 0
+}
+
+@test "precheck: a bad digest, or a bad or unset account or retry setting, is refused before any AWS call" {
+	local setting
+	for setting in DIGEST=sha256:abc DIGEST= PUBLISH_ACCOUNT_ID= PUBLISH_ACCOUNT_ID=12345 \
+		"PUBLISH_ACCOUNT_ID=$PUBLISH_ACCOUNT " AWS_RETRY_MODE= AWS_MAX_ATTEMPTS=; do
+		setup
+		export "${setting?}"
+		publish precheck-version-tags
+		expect_status 1
+		lacks_text "✔ all version tags"
+		expect_eq "$(count_lines "$FAKE_DIR/order.log")" 0
+	done
 }
 
 # --- every command -----------------------------------------------------------------------------------------------
