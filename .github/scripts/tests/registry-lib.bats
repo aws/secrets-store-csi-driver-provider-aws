@@ -73,6 +73,28 @@ lib() {
 	done
 }
 
+@test "check_target: a bad or unset PRACTICE is refused for either repo, as is an unset repo" {
+	local repo practice
+	for repo in "$PROD" "public.ecr.aws/$SANDBOX_PATH"; do
+		for practice in True TRUE ""; do
+			PUBLIC_REPO=$repo PRACTICE=$practice lib check_target
+			has_line "✘ PRACTICE must be true or false, not $(printf '%q' "$practice")"
+			has_line "rc=1"
+			lacks_text "✔"
+		done
+		unset PRACTICE
+		PUBLIC_REPO=$repo lib check_target
+		has_line "✘ PRACTICE must be true or false, not ''"
+		has_line "rc=1"
+		lacks_text "✔"
+	done
+
+	PRACTICE=false lib check_target
+	has_line "✘ PUBLIC_REPO is not set"
+	has_line "rc=1"
+	lacks_text "✔"
+}
+
 # --- check_platforms ---------------------------------------------------------------------------------------------
 
 # platforms <name> <jq filter on the good index> : writes that index and runs check_platforms on it.
@@ -124,7 +146,7 @@ platforms() {
 	has_line "rc=1"
 }
 
-@test "check_platforms: an index it can't read fails, as does one entry posing as two" {
+@test "check_platforms: an index it can't read fails, as does one entry posing as two or an entry with no platform" {
 	printf '<html>not json</html>' >"$BATS_TEST_TMPDIR/not-json"
 	lib check_platforms "$BATS_TEST_TMPDIR/not-json" the-index
 	has_line "✘ could not read the platforms of the-index"
@@ -139,6 +161,11 @@ platforms() {
 	platforms variant-number '.manifests[1].platform.variant = 8'
 	has_line "✘ could not read the platforms of the-index"
 	platforms no-manifests 'del(.manifests)'
+	has_line "✘ could not read the platforms of the-index"
+	has_line "rc=1"
+	lacks_text "✔"
+	# amd64 and arm64 are both there; only the extra entry has no platform.
+	platforms extra-no-platform '.manifests += [.manifests[0] | del(.platform)]'
 	has_line "✘ could not read the platforms of the-index"
 	has_line "rc=1"
 	lacks_text "✔"
