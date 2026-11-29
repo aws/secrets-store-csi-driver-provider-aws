@@ -350,15 +350,17 @@ jobs:
 
       # Tool setup runs before any AWS credentials exist: a pinned crane release, checked against a pinned sha256.
       - name: Install crane
-        run: bash .github/scripts/publish-image.sh install-crane
+        run: bash .github/scripts/install-crane.sh
 
       # Credentials go to step outputs only, never to the job environment; each AWS step gets them through its own
-      # env:. allowed-account-ids comes from the same ARN the role-accounts step checked.
+      # env:. allowed-account-ids comes from the same ARN the role-accounts step checked. The session name puts the
+      # run in the publish account's CloudTrail.
       - name: Get AWS credentials
         id: aws
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
           role-to-assume: ${{ vars.PUBLISH_ROLE_ARN }}
+          role-session-name: ascp-publish-${{ github.run_id }}-${{ github.run_attempt }}
           # ECR Public's auth and the CLI's ecr-public commands use us-east-1 (it also has a us-west-2 endpoint,
           # not used here).
           aws-region: us-east-1

@@ -182,7 +182,7 @@ YAML
 		return 1
 	fi
 	# crane is installed before any AWS credentials exist, so that step gets none.
-	step_block "$block" "Install crane" | grep -qxF '        run: bash .github/scripts/publish-image.sh install-crane'
+	step_block "$block" "Install crane" | grep -qxF '        run: bash .github/scripts/install-crane.sh'
 	expect_eq "$(count_matching "$(step_block "$block" "Install crane")" 'steps\.aws\.outputs|^        env:')" 0
 	step_block "$block" "Check the version tags are free" |
 		grep -qxF '        run: bash .github/scripts/publish-image.sh precheck-version-tags'
@@ -197,6 +197,7 @@ YAML
 	local step
 	step=$(step_block "$(job_block "$RELEASE" publish-version-tags)" "Get AWS credentials")
 	expect_eq "$(count_matching "$step" '^          role-to-assume: \$\{\{ vars\.PUBLISH_ROLE_ARN \}\}$')" 1
+	expect_eq "$(count_matching "$step" '^          role-session-name: ascp-publish-\$\{\{ github\.run_id \}\}-\$\{\{ github\.run_attempt \}\}$')" 1
 	expect_eq "$(count_matching "$step" '^          aws-region: us-east-1$')" 1
 	expect_eq "$(count_matching "$step" '^          allowed-account-ids: \$\{\{ steps\.accounts\.outputs\.publishAccountId \}\}$')" 1
 	expect_eq "$(count_matching "$step" '^          output-credentials: true$')" 1
@@ -214,19 +215,25 @@ YAML
 	expect_eq "$(count_matching "$step" '^          output-env-credentials: false$')" 1
 	expect_eq "$(count_matching "$step" 'role-chaining')" 0
 	expect_eq "$(count_matching "$block" 'steps\.pull\.outputs')" 3
-	expect_eq "$(count_matching "$(step_block "$block" "Copy the tested image to the version tags")" \
-		'^          STAGING_PULL_(ACCESS_KEY_ID|SECRET_ACCESS_KEY|SESSION_TOKEN): \$\{\{ steps\.pull\.outputs\.aws-(access-key-id|secret-access-key|session-token) \}\}$')" 3
+	step=$(step_block "$block" "Copy the tested image to the version tags")
+	expect_eq "$(count_matching "$step" '^          STAGING_PULL_ACCESS_KEY_ID: \$\{\{ steps\.pull\.outputs\.aws-access-key-id \}\}$')" 1
+	expect_eq "$(count_matching "$step" '^          STAGING_PULL_SECRET_ACCESS_KEY: \$\{\{ steps\.pull\.outputs\.aws-secret-access-key \}\}$')" 1
+	expect_eq "$(count_matching "$step" '^          STAGING_PULL_SESSION_TOKEN: \$\{\{ steps\.pull\.outputs\.aws-session-token \}\}$')" 1
 	# Nothing in the workflow chains roles.
 	expect_eq "$(grep -cE 'sts assume-role|role-chaining' "$RELEASE" || true)" 0
 }
 
-@test "publish-version-tags: both publish steps take the digest from build and the keys from the credentials step" {
+@test "publish-version-tags: both publish steps take the digest from build, and only they get the publish keys" {
 	local block name step
 	block=$(job_block "$RELEASE" publish-version-tags)
+	# 3 keys in each of the 2 publish steps, none anywhere else in the job.
+	expect_eq "$(count_matching "$block" 'steps\.aws\.outputs')" 6
 	for name in "Check the version tags are free" "Copy the tested image to the version tags"; do
 		step=$(step_block "$block" "$name")
 		expect_eq "$(count_matching "$step" '^          DIGEST: \$\{\{ needs\.build\.outputs\.digest \}\}$')" 1
+		expect_eq "$(count_matching "$step" '^          AWS_ACCESS_KEY_ID: \$\{\{ steps\.aws\.outputs\.aws-access-key-id \}\}$')" 1
 		expect_eq "$(count_matching "$step" '^          AWS_SECRET_ACCESS_KEY: \$\{\{ steps\.aws\.outputs\.aws-secret-access-key \}\}$')" 1
+		expect_eq "$(count_matching "$step" '^          AWS_SESSION_TOKEN: \$\{\{ steps\.aws\.outputs\.aws-session-token \}\}$')" 1
 	done
 	step=$(step_block "$block" "Copy the tested image to the version tags")
 	expect_eq "$(count_matching "$step" '^          IMAGE_REPO: \$\{\{ needs\.build\.outputs\.imageRepo \}\}$')" 1
