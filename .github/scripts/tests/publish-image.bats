@@ -133,16 +133,23 @@ staging_tags() {
 
 crane_route() { set_route crane "$@"; }
 
-# crane_config <mode label value> : both platforms' image configs carry this mode label ("" for none).
+# crane_config <mode label value> [<arm64 value>] : both platforms' image configs carry this mode label ("" for
+# none), or the arm64 one carries the second value if given.
 crane_config() {
-	if [[ -n "$1" ]]; then
-		jq -n --arg k "$LABEL" --arg v "$1" '{architecture: "amd64", os: "linux", config: {Labels: {($k): $v}}}' \
-			>"$FAKE_DIR/crane/config.out"
-	else
-		jq -n '{architecture: "amd64", os: "linux", config: {}}' >"$FAKE_DIR/crane/config.out"
-	fi
-	crane_route config:linux/amd64 config
-	crane_route config:linux/arm64 config
+	local arch value
+	for arch in amd64 arm64; do
+		value=$1
+		if [[ "$arch" == arm64 && $# -ge 2 ]]; then
+			value=$2
+		fi
+		if [[ -n "$value" ]]; then
+			jq -n --arg a "$arch" --arg k "$LABEL" --arg v "$value" \
+				'{architecture: $a, os: "linux", config: {Labels: {($k): $v}}}' >"$FAKE_DIR/crane/config-$arch.out"
+		else
+			jq -n --arg a "$arch" '{architecture: $a, os: "linux", config: {}}' >"$FAKE_DIR/crane/config-$arch.out"
+		fi
+		crane_route "config:linux/$arch" "config-$arch"
+	done
 }
 
 # Routes for a run that passes: both logins, the mode check, crane writes that succeed, and the
@@ -177,6 +184,12 @@ crane_writes() {
 }
 
 public_describes() { grep -c "^ecr-public describe-images " "$FAKE_DIR/aws-public.calls" || true; }
+
+# Nothing in the public repo was read: no tag lookup and no manifest read (the logins are allowed).
+expect_no_public_reads() {
+	expect_eq "$(public_describes)" 0
+	expect_eq "$(grep -c '^manifest ' "$FAKE_DIR/crane.calls" || true)" 0
+}
 describes_of() { grep -c "^ecr-public describe-images .* imageTag=$1 " "$FAKE_DIR/aws-public.calls" || true; }
 
 # order.log, one short line per call: "aws <service> <operation> [image id] key=<key>" or "crane <sub> <last arg>".
@@ -459,6 +472,24 @@ aws ecr-public describe-images imageTag=rehearsal-7-linux-arm64 key=AKIAPUBLISHM
 crane manifest $SANDBOX@$DIGEST"
 }
 
+@test "copy: a real run copies the X.Y.Z tags to the production repo" {
+	real_run
+	good_routes
+	publish copy-version-tags
+	expect_status 0
+	has_line "✔ target $PROD (real run, the production repo)"
+	has_line "✔ $STAGING_REPO@$DIGEST is staged as 3.1.5 and has no tags of the other mode"
+	has_line "✔ both images are labelled $LABEL=real"
+	has_line "✔ published $PROD@$DIGEST as 3.1.5 3.1.5-linux-amd64 3.1.5-linux-arm64"
+	expect_eq "$(grep '^copy ' "$FAKE_DIR/crane.calls")" "copy $STAGING_REPO@$DIGEST $PROD:3.1.5
+copy $STAGING_REPO@$DIGEST $PROD:3.1.5-linux-amd64
+copy $STAGING_REPO@$DIGEST $PROD:3.1.5-linux-arm64"
+	expect_eq "$(grep '^manifest ' "$FAKE_DIR/crane.calls")" "manifest $PROD@$DIGEST"
+	has_line "✔ platforms: linux/amd64 linux/arm64"
+	expect_eq "$(cat "$GITHUB_OUTPUT")" "publicRepo=$PROD"
+	expect_clean
+}
+
 @test "copy: every mix of absent and already-published tags writes only the absent ones (re-runs)" {
 	local states state tag expected i
 	for states in "absent absent absent" "ours absent absent" "absent ours absent" "absent absent ours" \
@@ -518,6 +549,93 @@ crane manifest $SANDBOX@$DIGEST"
 	expect_clean
 }
 
+@test "copy: a failed crane copy stops the run, with no read-back and no further write" {
+	good_routes
+	printf 'PUT https://public.ecr.aws/v2/x/manifests/rehearsal-7-linux-amd64: DENIED\n' >"$FAKE_DIR/crane/denied.err"
+	echo 1 >"$FAKE_DIR/crane/denied.exit"
+	crane_route copy:rehearsal-7-linux-amd64 denied
+	publish copy-version-tags
+	expect_status 1
+	has_line "✘ could not copy $STAGING_REPO@$DIGEST to $SANDBOX:rehearsal-7-linux-amd64 (crane exit 1)"
+	has_line "  PUT https://public.ecr.aws/v2/x/manifests/rehearsal-7-linux-amd64: DENIED"
+	expect_eq "$(crane_writes)" "copy rehearsal-7
+copy rehearsal-7-linux-amd64"
+	expect_eq "$(describes_of rehearsal-7-linux-amd64)" 1
+	expect_eq "$(describes_of rehearsal-7-linux-arm64)" 0
+	expect_eq "$(cat "$GITHUB_OUTPUT")" ""
+	expect_clean
+}
+
+# An index with amd64 and arm64 passes the label check, so only the last look can catch its extra entries.
+@test "copy: a published index with more than the two platforms fails after the writes" {
+	local index="$BATS_TEST_TMPDIR/index.json"
+	# The recorded index, with its 2 attestation entries.
+	tr -d '\n' <"$FIXTURES/index-public-3.1.4.json" >"$index"
+	export DIGEST="sha256:$(digest_of "$index")"
+	good_routes
+	cp "$index" "$FAKE_DIR/crane/manifest.out"
+	publish copy-version-tags
+	expect_status 1
+	has_line "✘ expected exactly linux/amd64 and linux/arm64, found: linux/amd64 linux/arm64 unknown/unknown unknown/unknown"
+	expect_eq "$(crane_writes)" "copy rehearsal-7
+copy rehearsal-7-linux-amd64
+copy rehearsal-7-linux-arm64"
+	expect_eq "$(cat "$GITHUB_OUTPUT")" ""
+	expect_clean
+}
+
+# An index without arm64 fails earlier: crane finds no arm64 image to read the label from. The error is crane
+# v0.22.1's, from `crane config --platform linux/arm64` on an amd64-only index.
+@test "copy: a source index without an arm64 image fails at the label check, before any public write" {
+	local index="$BATS_TEST_TMPDIR/amd64-only.json" ref
+	jq -c '.manifests |= map(select(.platform.architecture == "amd64"))' "$GOOD_INDEX" | tr -d '\n' >"$index"
+	export DIGEST="sha256:$(digest_of "$index")"
+	ref=$STAGING_REPO@$DIGEST
+	good_routes
+	printf 'Error: fetching config: reading image "%s": no child with platform linux/arm64 in index %s\n' "$ref" "$ref" \
+		>"$FAKE_DIR/crane/no-arm64.err"
+	echo 1 >"$FAKE_DIR/crane/no-arm64.exit"
+	crane_route config:linux/arm64 no-arm64
+	publish copy-version-tags
+	expect_status 1
+	has_line "✘ could not read the linux/arm64 image config of $ref (crane exit 1)"
+	has_line "  Error: fetching config: reading image \"$ref\": no child with platform linux/arm64 in index $ref"
+	expect_eq "$(crane_writes)" ""
+	expect_no_public_reads
+	expect_clean
+}
+
+@test "copy: the source digest must carry this run's stage tag, before any public write" {
+	local tags
+	# Only the -testing tag, or another run's stage tag.
+	for tags in "rehearsal-7-testing" "rehearsal-8-testing rehearsal-8"; do
+		setup
+		good_routes
+		staging_tags $tags
+		publish copy-version-tags
+		expect_status 1
+		has_line "✘ $STAGING_REPO@$DIGEST doesn't carry the stage tag rehearsal-7 (tags: $tags )"
+		expect_eq "$(crane_writes)" ""
+		expect_no_public_reads
+		expect_clean
+	done
+}
+
+@test "copy: a practice run refuses a digest with a release tag, before any public write" {
+	local tag
+	for tag in 3.1.4 3.1.4-testing; do
+		setup
+		good_routes
+		staging_tags rehearsal-7-testing rehearsal-7 "$tag"
+		publish copy-version-tags
+		expect_status 1
+		has_line "✘ practice run, but $STAGING_REPO@$DIGEST has the release tag $tag"
+		expect_eq "$(crane_writes)" ""
+		expect_no_public_reads
+		expect_clean
+	done
+}
+
 @test "copy: a real run refuses a digest with a rehearsal tag, before any public write" {
 	local tag
 	for tag in rehearsal-7 rehearsal-7-testing; do
@@ -529,7 +647,7 @@ crane manifest $SANDBOX@$DIGEST"
 		expect_status 1
 		has_line "✘ real run, but $STAGING_REPO@$DIGEST has the practice tag $tag"
 		expect_eq "$(crane_writes)" ""
-		expect_eq "$(public_describes)" 0
+		expect_no_public_reads
 		expect_clean
 	done
 }
@@ -545,6 +663,41 @@ crane manifest $SANDBOX@$DIGEST"
 		has_text "✘ practice run, but the linux/amd64 image's $LABEL label is"
 		expect_eq "$(crane_writes)" ""
 	done
+}
+
+@test "copy: a wrong or missing mode label on the arm64 image alone fails too, before any public write" {
+	local label
+	for label in real ""; do
+		setup
+		good_routes
+		crane_config practice "$label"
+		publish copy-version-tags
+		expect_status 1
+		has_line "✘ practice run, but the linux/arm64 image's $LABEL label is $(printf '%q' "$label")"
+		expect_eq "$(crane_writes)" ""
+		expect_no_public_reads
+		expect_clean
+	done
+
+	setup
+	real_run
+	good_routes
+	crane_config real practice
+	publish copy-version-tags
+	expect_status 1
+	has_line "✘ real run, but the linux/arm64 image's $LABEL label is practice"
+	expect_eq "$(crane_writes)" ""
+	expect_no_public_reads
+	expect_clean
+}
+
+@test "copy: a pull role outside the staging repo's account is refused before any call" {
+	good_routes
+	export STAGING_PULL_ROLE_ARN=arn:aws:iam::$PUBLISH_ACCOUNT:role/ExamplePullRole
+	publish copy-version-tags
+	expect_status 1
+	has_line "✘ the pull role is in account $PUBLISH_ACCOUNT, but the staging repo is in $STAGING_ACCOUNT"
+	expect_eq "$(count_lines "$FAKE_DIR/order.log")" 0
 }
 
 @test "copy: no credential or password reaches the output" {
@@ -569,14 +722,39 @@ crane manifest $SANDBOX@$DIGEST"
 	done
 }
 
-@test "copy: DOCKER_CONFIG is removed when a login fails" {
+# crane auth login only writes the config file, and succeeds even with an empty password, so a login fails when
+# get-login-password fails, on the left of the pipe.
+@test "copy: a failed get-login-password fails the login, and DOCKER_CONFIG is removed" {
+	local key registry
+	for key in get-login-password public:get-login-password; do
+		setup
+		good_routes
+		aws_error no-password AccessDeniedException GetAuthorizationToken "User is not authorized"
+		aws_route "$key" no-password
+		registry=public.ecr.aws
+		if [[ "$key" == get-login-password ]]; then
+			registry=$STAGING_REGISTRY
+		fi
+		publish copy-version-tags
+		expect_status 1
+		has_line "✘ could not log in to $registry (exit 254)"
+		has_text "An error occurred (AccessDeniedException) when calling the GetAuthorizationToken operation"
+		lacks_text "✔ logged in to $registry"
+		expect_eq "$(crane_writes)" ""
+		expect_no_public_reads
+		expect_clean
+	done
+}
+
+@test "copy: a failed crane login (it could not write its config) fails, and DOCKER_CONFIG is removed" {
 	good_routes
-	echo "Error: invalid username/password" >"$FAKE_DIR/crane/bad-login.err"
+	echo "Error: made-up failure saving the config file" >"$FAKE_DIR/crane/bad-login.err"
 	echo 1 >"$FAKE_DIR/crane/bad-login.exit"
 	crane_route login:public.ecr.aws bad-login
 	publish copy-version-tags
 	expect_status 1
 	has_line "✘ could not log in to public.ecr.aws (exit 1)"
+	has_line "  Error: made-up failure saving the config file"
 	expect_eq "$(crane_writes)" ""
 	expect_clean
 }

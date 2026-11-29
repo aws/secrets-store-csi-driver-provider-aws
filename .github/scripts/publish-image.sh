@@ -176,7 +176,8 @@ read_public_tag() {
 
 # read_back <tag> <expected> <tolerated>... : after a write, reads the tag until it shows <expected>. A value in
 # <tolerated> ("null" means absent) is a read that hasn't caught up yet: retried, up to READ_BACK_ATTEMPTS reads
-# READ_BACK_PAUSE seconds apart, then a failure. Any other digest is a failure at once, never retried. Every read is printed, so a run's log shows how long the write took to become visible.
+# READ_BACK_PAUSE seconds apart, then a failure. Any other digest is a failure at once, never retried. Every read is
+# printed, so a run's log shows how long the write took to become visible.
 read_back() {
 	local tag=$1 expected=$2 attempt=1 value known tolerated
 	shift 2
