@@ -1,8 +1,8 @@
 #!/usr/bin/env bats
 #
-# Tests for registry-lib.sh (the helpers and checks the release scripts source). Each test sources the library into
-# a fresh bash with fatal-free ok/fail printers and calls one function. The fake curl (fake-bin/) replays recorded
-# replies, so no test touches a registry.
+# Tests for registry-lib.sh (the checks and helpers the release scripts source). Each test sources the library into
+# a fresh bash with fatal-free ok/fail printers and calls one function. crane_read runs the fake crane (fake-bin/),
+# so no test touches a registry.
 
 load test_helper
 
@@ -12,10 +12,9 @@ SANDBOX_PATH=example-sandbox/secrets-store-csi-driver-provider-aws
 
 setup() {
 	common_setup
-	registry_setup
-	export REGISTRY_URL=$ECR REGISTRY_RETRY_SCALE=0 REGISTRY_PACE_SECONDS=0 REGISTRY_DEADLINE=300
-	export REGISTRY_REPO_PATH=$REPO_PATH
-	export REGISTRY_WORK_DIR="$BATS_TEST_TMPDIR/work"
+	reads_setup
+	# Short, so a test that breaks crane_read fails in seconds instead of retrying for minutes.
+	export REGISTRY_DEADLINE=20 REGISTRY_WORK_DIR="$BATS_TEST_TMPDIR/work"
 	mkdir -p "$REGISTRY_WORK_DIR"
 	unset PUBLIC_REPO
 	# The recorded public 3.1.4 index without its 2 attestation entries (as staging-image.bats makes it).
@@ -157,15 +156,106 @@ platforms() {
 	lacks_text "✔"
 }
 
-# --- HTTP helpers ------------------------------------------------------------------------------------------------
+# --- crane_read --------------------------------------------------------------------------------------------------
 
-@test "list_tags: follows the recorded page link and lists every tag" {
-	route "$(token_url)" token
-	route "$(tags_url)" tags-page1
-	route "$(page2_url)" tags-page2
-	lib list_tags "$BATS_TEST_TMPDIR/tags"
+READ_DIGEST=sha256:2222222222222222222222222222222222222222222222222222222222222222
+
+# Sets up the reply "good": crane digest printing READ_DIGEST.
+good_reply() {
+	echo "$READ_DIGEST" >"$BATS_TEST_TMPDIR/digest"
+	read_reply good "$BATS_TEST_TMPDIR/digest"
+}
+
+# crane_read of the 3.1.5 tag's digest, into $BATS_TEST_TMPDIR/out.
+read_digest() { lib crane_read "$BATS_TEST_TMPDIR/out" digest "$PROD:3.1.5"; }
+
+@test "crane_read: a read that works runs crane once, anonymously, within the time limit" {
+	good_reply
+	read_route digest:3.1.5 good
+	# Long enough that the 60 s limit per call, not the time left, bounds the call.
+	export REGISTRY_DEADLINE=300
+	read_digest
 	has_line "rc=0"
-	grep -qxF 3.1.4 "$BATS_TEST_TMPDIR/tags"
-	grep -qxF latest "$BATS_TEST_TMPDIR/tags"
-	expect_eq "$(calls_to "$(page2_url)")" 1
+	expect_eq "$(cat "$BATS_TEST_TMPDIR/out")" "$READ_DIGEST"
+	expect_eq "$(read_calls digest:3.1.5)" 1
+	expect_eq "$(cat "$FAKE_DIR/timeout.calls")" "60 crane digest $PROD:3.1.5"
+	expect_eq "$(cat "$FAKE_DIR/crane.docker-config")" "$REGISTRY_WORK_DIR/anonymous-docker-config"
+}
+
+@test "crane_read: any other failure is retried until crane works" {
+	good_reply
+	read_route digest:3.1.5 unknown,throttled,head-refused-then-throttled,short-config,other-host-refused,refusal-in-text,good
+	read_digest
+	has_line "rc=0"
+	expect_eq "$(read_calls digest:3.1.5)" 7
+	has_line "  Error: GET https://public.ecr.aws/v2/x/y/manifests/z: MANIFEST_UNKNOWN: Requested image not found"
+	has_line "  Error: GET https://public.ecr.aws/v2/x/y/manifests/z: TOOMANYREQUESTS: Rate exceeded"
+	has_line "  crane digest $PROD:3.1.5 failed (exit 1), retrying in 0 s"
+}
+
+@test "crane_read: a lasting failure stops at the deadline and shows crane's last error" {
+	read_route digest:3.1.5 unknown
+	# Real pauses: the first (2 s, plus the 5 s floor) fits in the 10 s with time to spare, the second (4 s) doesn't.
+	export REGISTRY_RETRY_SCALE=1 REGISTRY_DEADLINE=10
+	read_digest
+	has_line "rc=75"
+	expect_eq "$(read_calls digest:3.1.5)" 2
+	has_line "  crane digest $PROD:3.1.5 failed (exit 1), retrying in 2 s"
+	has_line "  crane digest $PROD:3.1.5 failed (exit 1); no time left to retry"
+	has_line "  Error: GET https://public.ecr.aws/v2/x/y/manifests/z: MANIFEST_UNKNOWN: Requested image not found"
+}
+
+@test "crane_read: a refusal, a missing repo or a digest mismatch is not retried" {
+	local reply
+	good_reply
+	for reply in denied unauthorized forbidden no-repo other-manifest other-config; do
+		read_route digest:3.1.5 "$reply,good"
+		: >"$FAKE_DIR/crane.keys"
+		read_digest
+		has_line "rc=1"
+		expect_eq "$(read_calls digest:3.1.5)" 1
+		has_line "  $(cat "$FAKE_DIR/crane/$reply.err")"
+		has_line "  crane digest $PROD:3.1.5 failed in a way a retry won't fix; not retrying"
+	done
+}
+
+@test "crane_read: a deadline or retry scale that is not a whole number is refused" {
+	local value
+	for value in x 1.5 -1 08 0600; do
+		export REGISTRY_DEADLINE=$value
+		read_digest
+		has_line "rc=1"
+		has_line "  REGISTRY_DEADLINE must be a whole number of seconds"
+		export REGISTRY_DEADLINE=20 REGISTRY_RETRY_SCALE=$value
+		read_digest
+		has_line "rc=1"
+		has_line "  REGISTRY_RETRY_SCALE must be a whole number"
+		export REGISTRY_RETRY_SCALE=0
+	done
+	export REGISTRY_DEADLINE=""
+	read_digest
+	has_line "rc=1"
+	expect_eq "$(read_calls digest:3.1.5)" 0
+}
+
+@test "crane_read: with no time left, crane is not run" {
+	export REGISTRY_DEADLINE=0
+	read_digest
+	has_line "rc=75"
+	has_line "  no time left to run crane digest $PROD:3.1.5"
+	expect_eq "$(read_calls digest:3.1.5)" 0
+}
+
+@test "crane_read: uses its own empty Docker config, not a saved login the caller has" {
+	local saved="$BATS_TEST_TMPDIR/saved-login" login='{"auths":{"public.ecr.aws":{"auth":"bWFkZS11cDptYWRlLXVw"}}}'
+	mkdir -p "$saved"
+	echo "$login" >"$saved/config.json"
+	# The fake fails the test if crane runs with DOCKER_AUTH_CONFIG or REGISTRY_AUTH_FILE set.
+	export DOCKER_CONFIG=$saved REGISTRY_AUTH_FILE="$saved/config.json" DOCKER_AUTH_CONFIG=$login
+	good_reply
+	read_route digest:3.1.5 good
+	read_digest
+	has_line "rc=0"
+	# The fake checks that this directory holds only a config.json of {}.
+	expect_eq "$(cat "$FAKE_DIR/crane.docker-config")" "$REGISTRY_WORK_DIR/anonymous-docker-config"
 }

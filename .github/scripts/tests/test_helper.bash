@@ -86,50 +86,57 @@ crane_tags() {
 # crane_fails <status> : the fake crane exits with <status> instead of listing tags.
 crane_fails() { echo "$1" >"$FAKE_DIR/crane-ls.exit"; }
 
-count_lines() { wc -l <"$1" | tr -d ' '; }
+# --- anonymous reads with the fake crane (crane_read in registry-lib.sh) ------------------------------------------
 
-# --- routes for the fake curl (registry requests) ----------------------------------------------------------------
-
-ECR=https://ecr.test
-REPO_PATH=aws-secrets-manager/secrets-store-csi-driver-provider-aws
-
-# Call after common_setup in tests whose script talks to a registry with curl (registry-lib.sh).
-registry_setup() {
-	mkdir -p "$FAKE_DIR/fixtures"
-	: >"$FAKE_DIR/routes"
-	: >"$FAKE_DIR/curl.calls"
-	export RELEASE_CHECK_ECR_URL=$ECR
-	local code
-	for code in 400 403 429 500 503; do
-		make_reply "status-$code" "$code"
+# Call after common_setup in tests whose script reads a public repo with crane_read.
+reads_setup() {
+	mkdir -p "$FAKE_DIR/crane"
+	local file
+	for file in crane.routes crane.keys crane.docker-config order.log; do
+		: >"$FAKE_DIR/$file"
 	done
+	unset DOCKER_CONFIG DOCKER_AUTH_CONFIG REGISTRY_AUTH_FILE
+	export REGISTRY_RETRY_SCALE=0
+	# Made-up crane errors, in the format crane v0.22.1 prints for ECR Public.
+	read_error unknown "Error: GET https://public.ecr.aws/v2/x/y/manifests/z: MANIFEST_UNKNOWN: Requested image not found"
+	read_error throttled "Error: GET https://public.ecr.aws/v2/x/y/manifests/z: TOOMANYREQUESTS: Rate exceeded"
+	# A refused HEAD is only a warning when crane then tries a GET; the GET's error is the one that counts.
+	read_error head-refused-then-throttled "2026/11/30 12:00:00 HEAD request failed, falling back on GET: HEAD https://public.ecr.aws/v2/x/y/manifests/z: unexpected status code 403 Forbidden (HEAD responses have no body, use GET for details)
+Error: GET https://public.ecr.aws/v2/x/y/manifests/z: TOOMANYREQUESTS: Rate exceeded"
+	read_error short-config "Error: error verifying size; got 5, want 10"
+	# A refusal from another host, or one only mentioned in a reply's text, is retried.
+	read_error other-host-refused "Error: GET https://made-up-blob-host.example/x: unexpected status code 403 Forbidden: made-up body"
+	read_error refusal-in-text "Error: GET https://public.ecr.aws/v2/x/y/manifests/z: unexpected status code 503 Service Unavailable: made-up body: unexpected status code 403 "
+	# Errors a retry can't fix (REGISTRY_CRANE_FINAL in registry-lib.sh).
+	read_error denied "Error: GET https://public.ecr.aws/v2/x/y/manifests/z: DENIED: made-up access denied"
+	read_error unauthorized "Error: GET https://public.ecr.aws/token/: UNAUTHORIZED: made-up authentication required"
+	read_error forbidden "Error: GET https://public.ecr.aws/v2/x/y/manifests/z: unexpected status code 403 Forbidden: made-up body"
+	read_error no-repo "Error: GET https://public.ecr.aws/v2/x/y/manifests/z: NAME_UNKNOWN: The repository with name 'y' does not exist"
+	read_error other-manifest 'Error: manifest digest: "sha256:1111111111111111111111111111111111111111111111111111111111111111" does not match requested digest: "sha256:2222222222222222222222222222222222222222222222222222222222222222" for "public.ecr.aws/x/y@sha256:2222222222222222222222222222222222222222222222222222222222222222"'
+	read_error other-config "Error: error verifying sha256 checksum after reading 10 bytes; got \"sha256:1111111111111111111111111111111111111111111111111111111111111111\", want \"sha256:2222222222222222222222222222222222222222222222222222222222222222\""
 }
 
-token_url() { echo "$ECR/token/?scope=repository:$REPO_PATH:pull"; }
-manifest_url() { echo "$ECR/v2/$REPO_PATH/manifests/$1"; }
-tags_url() { echo "$ECR/v2/$REPO_PATH/tags/list?n=1000"; }
-
-# route <url> <fixture>[,<fixture>...]
-route() { echo "$1 $2" >>"$FAKE_DIR/routes"; }
-
-# The URL of the recorded page 2 (from the recorded page 1's link header).
-page2_url() {
-	local link
-	link=$(grep -i '^link:' "$FIXTURES/tags-page1.headers" | sed -E 's/^[^<]*<([^>]*)>.*$/\1/')
-	echo "$ECR$link"
+# read_route <key> <reply>[,<reply>...] : replaces any earlier route for the key (see fake-bin/crane).
+read_route() {
+	local routes="$FAKE_DIR/crane.routes"
+	awk -v key="$1" '$1 != key' "$routes" >"$routes.new"
+	echo "$1 $2" >>"$routes.new"
+	mv "$routes.new" "$routes"
 }
 
-# make_reply <name> <status> [body] : a reply with a plain header block, for cases a real server can't be made
-# to send on demand.
-make_reply() {
-	local name=$1 status=$2 body=${3:-}
-	printf 'HTTP/2 %s \r\ncontent-type: application/json; charset=utf-8\r\ndocker-distribution-api-version: registry/2.0\r\n\r\n' \
-		"$status" >"$FAKE_DIR/fixtures/$name.headers"
-	printf '%s' "$body" >"$FAKE_DIR/fixtures/$name.body"
+# read_reply <name> <file> : a reply that prints the file's bytes.
+read_reply() { cp "$2" "$FAKE_DIR/crane/$1.out"; }
+
+# read_error <name> <error text> : a reply that prints the error to stderr and exits 1, as crane does on any failure.
+read_error() {
+	printf '%s\n' "$2" >"$FAKE_DIR/crane/$1.err"
+	echo 1 >"$FAKE_DIR/crane/$1.exit"
 }
 
-# Number of fake curl calls to one URL.
-calls_to() { awk -v url="$1" '$2 == url' "$FAKE_DIR/curl.calls" | wc -l | tr -d ' '; }
+# Number of fake crane calls with one key.
+read_calls() { grep -cxF -- "$1" "$FAKE_DIR/crane.keys" || true; }
+
+count_lines() { wc -l <"$1" | tr -d ' '; }
 
 # --- assertions --------------------------------------------------------------------------------------------------
 

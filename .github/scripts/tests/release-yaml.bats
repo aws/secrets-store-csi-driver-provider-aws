@@ -263,30 +263,63 @@ YAML
 
 # --- anonymous verify jobs -------------------------------------------------------------------------------------------
 
-# check_no_credential_path <file> <job id> : the job has no way to get AWS credentials. Outside comments: no
-# id-token, no environment, no secrets reference, no uses: but harden-runner and checkout, and no AWS_* name in the
-# workflow, job or step env: except "AWS_EC2_METADATA_DISABLED: 'true'". Prints each problem; returns 1 if any.
+# check_no_credential_path <file> <job id> : the job has no way to get AWS credentials. Read with yq, so comments,
+# quoting and the one-line `- { uses: ... }` step form can't hide anything: permissions is a map of read or none,
+# with no id-token; no environment; the word secrets (any case) nowhere in the job; no job-level uses: and no step
+# uses: but harden-runner and checkout; no AWS_* name anywhere in the job but AWS_EC2_METADATA_DISABLED, and that one
+# only as an env key set to 'true'; and no secrets or AWS_ anywhere outside the jobs. YAML aliases (*x) are expanded
+# first, as yq's has() doesn't see through them, and a `<<:` merge key anywhere fails the check: yq can let a merge
+# overwrite a key written next to it (it depends on the yq version). Prints each problem; returns 1 if any, or if yq
+# fails.
 check_no_credential_path() {
-	local file=$1 job=$2 block uses name bad=0
-	block=$(job_block "$file" "$job" | grep -v '^ *#' || true)
-	if [[ -z "$block" ]]; then
+	local file="$BATS_TEST_TMPDIR/expanded.yml" job=$2 json uses_list uses outside name metadata_text metadata_true merges
+	local bad=0
+	# The word secrets in any form (secrets.X, secrets['X'], toJSON(secrets), secrets: inherit) and any case (GitHub
+	# reads SECRETS.X too), but not inside a name like the repo's. In the JSON a line break is the two characters \n,
+	# so a secret at the start of a line follows \n, \r or \t.
+	local secrets_re='(^|[^A-Za-z0-9_/-]|\\[nrt])secrets([^A-Za-z0-9_-]|$)'
+	export JOB=$job
+	if ! merges=$(yq '[.. | select(tag == "!!map") | keys[] | select(. == "<<")] | length' "$1"); then
+		echo "yq could not read $1"
+		return 1
+	fi
+	if [[ "$merges" != 0 ]]; then
+		echo "the workflow has a <<: merge key"
+		return 1
+	fi
+	if ! yq 'explode(.)' "$1" >"$file"; then
+		echo "yq could not read $1"
+		return 1
+	fi
+	if [[ "$(yq '.jobs | has(strenv(JOB))' "$file")" != true ]]; then
 		echo "no job $job"
 		return 1
 	fi
-	if [[ "$block" == *id-token* ]]; then
-		echo "$job has id-token"
+	# The job as one line of JSON: no comments, every key and value quoted the same way.
+	if ! json=$(yq -o json -I 0 '.jobs[strenv(JOB)]' "$file") ||
+		! uses_list=$(yq '.jobs[strenv(JOB)].steps[] | select(has("uses")) | .uses' "$file") ||
+		! outside=$(yq -o json 'del(.jobs)' "$file"); then
+		echo "yq could not read $1"
+		return 1
+	fi
+	if [[ "$(yq '.jobs[strenv(JOB)].permissions | [tag == "!!map", (has("id-token") | not),
+		([.[] | select(. != "read") | select(. != "none")] | length) == 0] | all' "$file")" != true ]]; then
+		echo "$job permissions are not a read-only map without id-token"
 		bad=1
 	fi
-	if [[ "$(count_matching "$block" '^ +environment:')" != 0 ]]; then
+	if [[ "$(yq '.jobs[strenv(JOB)] | has("environment")' "$file")" != false ]]; then
 		echo "$job has an environment"
 		bad=1
 	fi
-	# The word secrets in any form (secrets.X, secrets['X'], toJSON(secrets)), but not inside a name like the repo's.
-	if printf '%s\n' "$block" | grep -qE '(^|[^A-Za-z0-9_/-])secrets([^A-Za-z0-9_-]|$)'; then
+	if printf '%s\n' "$json" | grep -qiE "$secrets_re"; then
 		echo "$job reads secrets"
 		bad=1
 	fi
-	for uses in $(printf '%s\n' "$block" | sed -nE 's/^ +(- )?uses: ([^ ]+).*/\2/p'); do
+	if [[ "$(yq '.jobs[strenv(JOB)] | has("uses")' "$file")" != false ]]; then
+		echo "$job calls a reusable workflow"
+		bad=1
+	fi
+	for uses in $uses_list; do
 		case "$uses" in
 		step-security/harden-runner@* | actions/checkout@*) ;;
 		*)
@@ -295,19 +328,26 @@ check_no_credential_path() {
 			;;
 		esac
 	done
-	for name in $(printf '%s\n' "$block" | grep -oE 'AWS_[A-Z0-9_]+' | sort -u); do
+	for name in $(printf '%s\n' "$json" | grep -oE 'AWS_[A-Z0-9_]+' | sort -u); do
 		if [[ "$name" != AWS_EC2_METADATA_DISABLED ]]; then
 			echo "$job names $name"
 			bad=1
 		fi
 	done
-	if [[ "$block" == *AWS_EC2_METADATA_DISABLED* &&
-		"$(count_matching "$block" "^ +AWS_EC2_METADATA_DISABLED: 'true'$")" != "$(count_matching "$block" AWS_EC2_METADATA_DISABLED)" ]]; then
-		echo "$job sets AWS_EC2_METADATA_DISABLED to something other than 'true'"
+	metadata_text=$(printf '%s\n' "$json" | grep -oE 'AWS_EC2_METADATA_DISABLED' | wc -l | tr -d ' ')
+	metadata_true=$(yq '[.jobs[strenv(JOB)] | .. | select(tag == "!!map") | to_entries[] |
+		select(.key == "AWS_EC2_METADATA_DISABLED") | select(.value == "true") | select((.value | tag) == "!!str")] |
+		length' "$file")
+	if [[ "$metadata_text" != "$metadata_true" ]]; then
+		echo "$job names AWS_EC2_METADATA_DISABLED other than as an env key set to 'true'"
 		bad=1
 	fi
-	if awk '/^jobs:$/ { exit } !/^ *#/' "$file" | grep -q 'AWS_'; then
+	if printf '%s\n' "$outside" | grep -q 'AWS_'; then
 		echo "the workflow names an AWS_ variable outside its jobs"
+		bad=1
+	fi
+	if printf '%s\n' "$outside" | grep -qiE "$secrets_re"; then
+		echo "the workflow reads secrets outside its jobs"
 		bad=1
 	fi
 	return "$bad"
@@ -319,6 +359,80 @@ check_no_credential_path() {
 	expect_eq "$output" ""
 }
 
+# credential_case <expected line> [<top-level lines>] : writes stdin (a job body, indented 4) as job "j" of a small
+# workflow, after any top-level lines, and checks that check_no_credential_path prints exactly that line ("" for
+# none) and fails (passes for "").
+credential_case() {
+	local file="$BATS_TEST_TMPDIR/workflow.yml"
+	{
+		printf 'name: t\non: workflow_dispatch\n%sjobs:\n  j:\n' "${2:-}"
+		cat
+	} >"$file"
+	run check_no_credential_path "$file" j
+	expect_eq "$output" "$1"
+	if [[ -z "$1" ]]; then
+		expect_status 0
+	else
+		expect_status 1
+	fi
+}
+
+@test "check_no_credential_path: catches each way a job could get AWS credentials" {
+	# The good job, and each rule broken once by a small change to it.
+	local good='    permissions:
+      contents: read
+    steps:
+      - uses: step-security/harden-runner@0000000000000000000000000000000000000000 # v2
+      - { name: x, uses: actions/checkout@0000000000000000000000000000000000000000 }
+      # uses: aws-actions/configure-aws-credentials@v4 (a comment, so it is not read)
+      - run: echo "secrets-store-csi-driver-provider-aws"
+        env:
+          AWS_EC2_METADATA_DISABLED: '"'true'"'
+'
+	local permissions='    permissions:
+      contents: read'
+	local metadata="AWS_EC2_METADATA_DISABLED: 'true'"
+	local metadata_message="j names AWS_EC2_METADATA_DISABLED other than as an env key set to 'true'"
+	# changed <from> <to> : the good job with the first <from> replaced by <to>.
+	changed() { printf '%s\n' "${good/"$1"/$2}"; }
+
+	local permissions_message="j permissions are not a read-only map without id-token"
+	credential_case "" <<<"$good"
+	credential_case "$permissions_message" <<<"$(changed 'contents: read' 'id-token: write')"
+	credential_case "$permissions_message" <<<"$(changed 'contents: read' 'contents: write')"
+	credential_case "$permissions_message" <<<"$(changed "$permissions" '    permissions: write-all')"
+	credential_case "$permissions_message" <<<"$(changed "$permissions" '')"
+	credential_case "j has an environment" <<<"$(changed '    steps:' '    environment: sandbox
+    steps:')"
+	credential_case "j reads secrets" <<<"$(changed 'echo ' 'echo ${{ secrets.X }} ')"
+	credential_case "j reads secrets" <<<"$(changed 'echo ' 'echo ${{ toJSON(secrets) }} ')"
+	credential_case "j reads secrets" <<<"$(changed 'echo ' 'echo ${{ SECRETS.X }} ')"
+	credential_case "j reads secrets" <<<"$good      - run: |
+          echo \${{
+          secrets.X }}"
+	credential_case "j uses aws-actions/configure-aws-credentials@v4" <<<"$good
+      - { name: y, uses: aws-actions/configure-aws-credentials@v4 }"
+	credential_case "j calls a reusable workflow" <<<"    uses: ./.github/workflows/other.yml
+$good"
+	credential_case "j names AWS_ACCESS_KEY_ID" <<<"$(changed 'echo ' 'AWS_ACCESS_KEY_ID=x echo ')"
+	credential_case "j names AWS_ROLE_ARN" <<<"$good          AWS_ROLE_ARN: arn"
+	credential_case "$metadata_message" <<<"$(changed "$metadata" 'AWS_EC2_METADATA_DISABLED: false')"
+	credential_case "$metadata_message" <<<"$(changed "$metadata" 'AWS_EC2_METADATA_DISABLED: true')"
+	credential_case "$metadata_message" <<<"$(changed 'echo ' 'AWS_EC2_METADATA_DISABLED=false echo ')"
+	credential_case "the workflow names an AWS_ variable outside its jobs" <<<"${good}env:
+  AWS_REGION: us-east-1"
+	credential_case "the workflow reads secrets outside its jobs" <<<"${good}env:
+  K: \${{ secrets.KEY }}"
+	# A merge that would overwrite the step's own uses: with checkout, and a step reused through a YAML alias.
+	credential_case "the workflow has a <<: merge key" 'x-checkout: &c { uses: actions/checkout@v4 }
+' <<<"$good      - { uses: aws-actions/configure-aws-credentials@v4, <<: *c }"
+	credential_case "j uses aws-actions/configure-aws-credentials@v4" \
+		'x-creds: &creds { uses: aws-actions/configure-aws-credentials@v4 }
+' <<<"$good      - *creds"
+	run check_no_credential_path "$BATS_TEST_TMPDIR/workflow.yml" other
+	expect_eq "$output" "no job other"
+}
+
 @test "verify-image: needs build and publish-version-tags, reads only, and checks build's digest" {
 	local block permissions step
 	block=$(job_block "$RELEASE" verify-image)
@@ -328,8 +442,12 @@ check_no_credential_path() {
 	permissions=$(printf '%s\n' "$block" | awk '/^    permissions:$/ { inside = 1; next } inside && /^    [^ ]/ { exit } inside')
 	expect_eq "$permissions" "      contents: read"
 	expect_eq "$(count_matching "$block" '^    runs-on: ubuntu-24\.04$')" 1
-	expect_eq "$(count_matching "$block" '^    timeout-minutes: 15$')" 1
+	expect_eq "$(count_matching "$block" '^    timeout-minutes: 20$')" 1
 	step_block "$block" "Checkout" | grep -qxF '          persist-credentials: false'
+	expect_eq "$(yq '[.jobs["verify-image"].steps[].name] | join(", ")' "$RELEASE")" \
+		"Harden Runner, Checkout, Work out the public tags, Install crane, Check the version tags anonymously"
+	step=$(step_block "$block" "Install crane")
+	expect_eq "$(count_matching "$step" '^        run: bash \.github/scripts/install-crane\.sh$')" 1
 	step=$(step_block "$block" "Check the version tags anonymously")
 	expect_eq "$(count_matching "$step" '^        run: bash \.github/scripts/verify-public-image\.sh version-tags$')" 1
 	expect_eq "$(count_matching "$step" '^          DIGEST: \$\{\{ needs\.build\.outputs\.digest \}\}$')" 1

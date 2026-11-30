@@ -3,23 +3,24 @@
 # The Release workflow's anonymous checks of what it published to ECR Public. One command per call:
 #
 #   version-tags   reads every version tag with no credentials and checks it serves DIGEST: the index (by its
-#                  digest header and by hashing its body), every image in the index (by hashing it) and every
-#                  image's config blob
+#                  digest and by hashing its manifest), every image in the index (by hashing it) and every image's
+#                  config (by hashing it)
 #
 # Inputs (environment):
 #   PUBLIC_REPO    public.ecr.aws/<namespace>/<name>; the production repo exactly when PRACTICE is false
 #   PRACTICE       true or false
 #   DIGEST         sha256:<64 hex>, the tested image index from the build job; never a digest read from a registry
 #   VERSION_TAGS   the three version tags from public-tags.sh
-# Test-only settings: REGISTRY_URL, REGISTRY_RETRY_SCALE, REGISTRY_PACE_SECONDS (see registry-lib.sh), and
-# REGISTRY_DEADLINE (default 600: the script stops after 10 minutes).
+#   crane on the PATH (the job installs it with install-crane.sh)
+# Test-only settings: REGISTRY_RETRY_SCALE (see registry-lib.sh), and REGISTRY_DEADLINE (default 600: the script
+# stops after 10 minutes).
 #
-# Anonymous by construction: the script runs only curl and python3 (no AWS CLI, docker or crane), and refuses to
-# start if any AWS credential variable is set. The token request carries no Authorization header; every other
-# request carries only the anonymous bearer token.
+# Anonymous by construction: the script runs only crane and python3 (no AWS CLI or docker), refuses to start if any
+# AWS credential variable is set, and runs every crane call with its own empty Docker config (no logins), whatever
+# DOCKER_CONFIG the job has.
 #
-# Each read is retried until it shows the tested digest or registry-lib.sh's retry budget runs out: a network
-# error, 429, 5xx, 404 and a missing digest header all retry, and every request is paced. A tag that shows any
+# Each read is retried until it works, until the registry refuses it, or until the deadline (crane_read in
+# registry-lib.sh): a tag that isn't readable yet, throttling and network errors all retry. A tag that shows any
 # other digest is on another image, and the check stops at once. Every failure ends in a ✘ line and exit 1.
 #
 # Bash 3.2 compatible: `set -e` is off inside functions called from `if`, `||` or `&&`, so every command's exit
@@ -30,9 +31,6 @@ set -euo pipefail
 # shellcheck source-path=SCRIPTDIR source=registry-lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/registry-lib.sh"
 
-readonly VERSION_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
-readonly REHEARSAL_RE='^rehearsal-[0-9]+$'
-readonly DIGEST_RE='^sha256:[0-9a-f]{64}$'
 # The AWS credential, profile and role variables this check refuses to run with.
 readonly CREDENTIAL_VARS="AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_PROFILE
 AWS_WEB_IDENTITY_TOKEN_FILE AWS_ROLE_ARN AWS_SHARED_CREDENTIALS_FILE AWS_CONFIG_FILE
@@ -55,15 +53,6 @@ trap 'cleanup; exit 129' HUP
 trap 'cleanup; exit 130' INT
 trap 'cleanup; exit 143' TERM
 
-require() {
-	local name
-	for name in "$@"; do
-		if [[ -z "${!name:-}" ]]; then
-			fail "$name is not set"
-		fi
-	done
-}
-
 # --- inputs ------------------------------------------------------------------------------------------------------
 
 refuse_credentials() {
@@ -78,13 +67,6 @@ refuse_credentials() {
 		fail "this check must run with no way to get AWS credentials; remove the variables above from the job"
 	fi
 	ok "no AWS credential variables are set"
-}
-
-require_digest() {
-	require DIGEST
-	if [[ ! "$DIGEST" =~ $DIGEST_RE ]]; then
-		fail "DIGEST $(printf '%q' "$DIGEST") is not sha256:<64 lowercase hex>"
-	fi
 }
 
 # Sets tag_list (an array) from VERSION_TAGS, with the same rules as publish-image.sh.
@@ -116,55 +98,47 @@ with open(sys.argv[1], "rb") as f:
 ' "$1"
 }
 
-# fetch <what> <http_request args>... : one read with the anonymous token. Anything but the expected status after
-# the retries is a failure: 200, or 307 for a blob (the registry redirects blob downloads).
-fetch() {
+# read_or_fail <what> <out file> <crane args>... : one anonymous crane read (crane_read); fails if it doesn't work.
+read_or_fail() {
 	local what=$1 rc=0
 	shift
-	http_request --retry-404 "$@" || rc=$?
+	crane_read "$@" || rc=$?
 	if ((rc == REGISTRY_OUT_OF_TIME)); then
 		fail "ran out of time reading $what"
 	fi
 	if ((rc != 0)); then
 		fail "could not read $what (see the error above)"
 	fi
-	case "$REGISTRY_HTTP_STATUS" in
-	200) ;;
-	307) [[ "${*: -1}" == */blobs/* ]] || fail "could not read $what (HTTP 307)" ;;
-	*) fail "could not read $what (HTTP $REGISTRY_HTTP_STATUS)" ;;
-	esac
 }
 
-# check_tag <tag> : the tag's digest header is DIGEST, and the manifest it serves hashes to DIGEST. Leaves the
-# manifest in $REGISTRY_WORK_DIR/index.json.
+# check_tag <tag> : the registry gives DIGEST as the tag's digest, and the manifest it serves hashes to DIGEST.
+# Leaves the manifest in $REGISTRY_WORK_DIR/index.json.
 check_tag() {
-	local tag=$1 url="$registry_base/manifests/$1" got
-	fetch "$tag" --want-header docker-content-digest --head --header "Authorization: Bearer $REGISTRY_TOKEN" \
-		--header "Accept: $REGISTRY_ACCEPT_MANIFEST" "$url"
-	got=$(header_value docker-content-digest) || fail "could not read the digest header of $tag"
+	local tag=$1 got
+	read_or_fail "the digest of $tag" "$REGISTRY_WORK_DIR/digest" digest "$PUBLIC_REPO:$tag"
+	got=$(cat "$REGISTRY_WORK_DIR/digest") || fail "could not read the digest of $tag"
 	if [[ ! "$got" =~ $DIGEST_RE ]]; then
-		fail "$tag has the digest header $(printf '%q' "$got"), not sha256:<64 hex>"
+		fail "$tag has the digest $(printf '%q' "$got"), not sha256:<64 hex>"
 	fi
 	if [[ "$got" != "$DIGEST" ]]; then
 		fail "$tag points at $got, not the tested $DIGEST: it is on another image; stopping"
 	fi
-	# ECR Public sends the digest header on HEAD only, so the body is hashed as a second, independent check.
-	fetch "the manifest of $tag" --header "Authorization: Bearer $REGISTRY_TOKEN" \
-		--header "Accept: $REGISTRY_ACCEPT_MANIFEST" "$url"
-	got=$(digest_of "$REGISTRY_WORK_DIR/body") || fail "could not hash the manifest of $tag"
+	# crane digest reads the registry's digest header (or, if that request fails, hashes the manifest); the manifest is
+	# also read and hashed here, so the tested digest is checked against the bytes the tag serves.
+	read_or_fail "the manifest of $tag" "$REGISTRY_WORK_DIR/index.json" manifest "$PUBLIC_REPO:$tag"
+	got=$(digest_of "$REGISTRY_WORK_DIR/index.json") || fail "could not hash the manifest of $tag"
 	if [[ "$got" != "$DIGEST" ]]; then
 		fail "the manifest $tag serves hashes to $got, not the tested $DIGEST: it is on another image; stopping"
 	fi
-	cp "$REGISTRY_WORK_DIR/body" "$REGISTRY_WORK_DIR/index.json" || fail "could not keep the manifest of $tag"
 	ok "$tag points at $DIGEST"
 }
 
-# check_image <digest> : the image manifest the index lists hashes to its digest, and its config blob is there.
+# check_image <digest> : the image manifest the index lists hashes to its digest, and its config hashes to the
+# config digest in that manifest. crane checks both hashes itself; they are checked again here.
 check_image() {
 	local image=$1 got config
-	fetch "image $image" --header "Authorization: Bearer $REGISTRY_TOKEN" \
-		--header "Accept: $REGISTRY_ACCEPT_MANIFEST" "$registry_base/manifests/$image"
-	got=$(digest_of "$REGISTRY_WORK_DIR/body") || fail "could not hash image $image"
+	read_or_fail "image $image" "$REGISTRY_WORK_DIR/image.json" manifest "$PUBLIC_REPO@$image"
+	got=$(digest_of "$REGISTRY_WORK_DIR/image.json") || fail "could not hash image $image"
 	if [[ "$got" != "$image" ]]; then
 		fail "image $image serves a manifest that hashes to $got; stopping"
 	fi
@@ -178,37 +152,31 @@ except Exception:
 if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
     sys.exit(1)
 print(digest)
-' "$REGISTRY_WORK_DIR/body"); then
+' "$REGISTRY_WORK_DIR/image.json"); then
 		fail "could not read the config digest of image $image"
 	fi
-	# A GET, not a HEAD: ECR Public refuses an anonymous HEAD on a blob, and answers a GET with a redirect to the
-	# download. The redirect is not followed; it shows the blob is there.
-	fetch "the config $config of image $image" --header "Authorization: Bearer $REGISTRY_TOKEN" \
-		"$registry_base/blobs/$config"
+	read_or_fail "the config of image $image" "$REGISTRY_WORK_DIR/config.json" config "$PUBLIC_REPO@$image"
+	got=$(digest_of "$REGISTRY_WORK_DIR/config.json") || fail "could not hash the config of image $image"
+	if [[ "$got" != "$config" ]]; then
+		fail "the config of image $image hashes to $got, not $config; stopping"
+	fi
 	ok "image $image and its config $config are public"
 }
 
 # --- commands ----------------------------------------------------------------------------------------------------
 
 cmd_version_tags() {
-	local rc=0 tag images image
+	local tag images image
 	refuse_credentials
 	check_target || exit 1
 	require_digest
 	require_version_tags
-	REGISTRY_REPO_PATH=${PUBLIC_REPO#public.ecr.aws/}
+	if ! command -v crane >/dev/null 2>&1; then
+		fail "crane is not installed (it reads the public tags)"
+	fi
 	REGISTRY_DEADLINE=${REGISTRY_DEADLINE:-600}
-	registry_base="${REGISTRY_URL:-https://public.ecr.aws}/v2/$REGISTRY_REPO_PATH"
 	REGISTRY_WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/verify-public-image.XXXXXX") ||
 		fail "could not create a temp directory"
-
-	get_token || rc=$?
-	if ((rc == REGISTRY_OUT_OF_TIME)); then
-		fail "ran out of time getting an anonymous token for $PUBLIC_REPO"
-	fi
-	if ((rc != 0)); then
-		fail "could not get an anonymous token for $PUBLIC_REPO (see the error above)"
-	fi
 
 	for tag in "${tag_list[@]}"; do
 		check_tag "$tag"
