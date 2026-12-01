@@ -1,9 +1,10 @@
 #!/usr/bin/env bats
 #
 # Structure tests for the release workflow's YAML. actionlint can't check what these check (and can't parse
-# release.yml's self-repository reusable call), so these line-based checks verify how jobs and steps are wired.
-# They follow image-check.bats: awk pulls out one job or step block, and each test asserts exact lines in it. The
-# parsers rely on this repo's layout: jobs at 2 spaces, job keys at 4, steps at "      - name:".
+# release.yml's self-repository reusable call), so these checks verify how jobs and steps are wired.
+# Newer checks read the YAML with yq (yq_job, yq_step). The older line-based ones follow image-check.bats: awk pulls
+# out one job or step block, and each test asserts exact lines in it. Those parsers rely on this repo's layout: jobs
+# at 2 spaces, job keys at 4, steps at "      - name:".
 #
 # One section per part of the release workflow, each headed "# --- <part> ---" with what it covers.
 
@@ -84,6 +85,27 @@ step_line() { printf '%s\n' "$1" | grep -nxF "      - name: $2" | cut -d: -f1; }
 
 # count_matching <text> <extended regex> : the number of lines of text matching it.
 count_matching() { printf '%s\n' "$1" | grep -cE -- "$2" || true; }
+
+# yq_job <job id> <yq expression> : the expression's result for that job of release.yml, e.g. yq_job build '.needs'.
+# yq reads the YAML the way GitHub does, so quoting, comments and layout can't change the result. If yq fails, it
+# prints nothing, so the check comparing its result fails.
+yq_job() { JOB=$1 yq "explode(.) | .jobs[strenv(JOB)] | $2" "$RELEASE"; }
+
+# yq_step <job id> <step name> <yq expression> : the same for one step of that job. Prints nothing unless the job has
+# exactly one step with that name.
+yq_step() {
+	local count
+	count=$(JOB=$1 STEP=$2 yq 'explode(.) | [.jobs[strenv(JOB)].steps[] | select(.name == strenv(STEP))] | length' "$RELEASE") ||
+		return 1
+	if [[ "$count" != 1 ]]; then
+		echo "$1 has $count steps named $2" >&2
+		return 1
+	fi
+	JOB=$1 STEP=$2 yq "explode(.) | .jobs[strenv(JOB)].steps[] | select(.name == strenv(STEP)) | $3" "$RELEASE"
+}
+
+# The number of strings in the job that read the publish role's login outputs (steps.aws.outputs).
+publish_key_reads() { yq_job "$1" '[.. | select(tag == "!!str") | select(test("steps[.]aws[.]outputs"))] | length'; }
 
 # --- direct needs ---------------------------------------------------------------------------------------------------
 
@@ -223,20 +245,27 @@ YAML
 	expect_eq "$(grep -cE 'sts assume-role|role-chaining' "$RELEASE" || true)" 0
 }
 
-@test "publish-version-tags: both publish steps take the digest from build, and only they get the publish keys" {
-	local block name step
-	block=$(job_block "$RELEASE" publish-version-tags)
-	# 3 keys in each of the 2 publish steps, none anywhere else in the job.
-	expect_eq "$(count_matching "$block" 'steps\.aws\.outputs')" 6
-	for name in "Check the version tags are free" "Copy the tested image to the version tags"; do
-		step=$(step_block "$block" "$name")
-		expect_eq "$(count_matching "$step" '^          DIGEST: \$\{\{ needs\.build\.outputs\.digest \}\}$')" 1
-		expect_eq "$(count_matching "$step" '^          AWS_ACCESS_KEY_ID: \$\{\{ steps\.aws\.outputs\.aws-access-key-id \}\}$')" 1
-		expect_eq "$(count_matching "$step" '^          AWS_SECRET_ACCESS_KEY: \$\{\{ steps\.aws\.outputs\.aws-secret-access-key \}\}$')" 1
-		expect_eq "$(count_matching "$step" '^          AWS_SESSION_TOKEN: \$\{\{ steps\.aws\.outputs\.aws-session-token \}\}$')" 1
-	done
-	step=$(step_block "$block" "Copy the tested image to the version tags")
-	expect_eq "$(count_matching "$step" '^          IMAGE_REPO: \$\{\{ needs\.build\.outputs\.imageRepo \}\}$')" 1
+@test "publish-version-tags: both publish steps take the digest from build, and only the copy step gets the publish keys" {
+	local job=publish-version-tags check="Check the version tags are free" copy="Copy the tested image to the version tags"
+	expect_eq "$(yq_step $job "$check" '.env.DIGEST')" '${{ needs.build.outputs.digest }}'
+	expect_eq "$(yq_step $job "$copy" '.env.DIGEST')" '${{ needs.build.outputs.digest }}'
+	# The check step reads anonymously, so it gets these and nothing else.
+	expect_eq "$(yq_step $job "$check" '.env | keys | join(" ")')" "PUBLIC_REPO PRACTICE DIGEST VERSION_TAGS"
+	expect_eq "$(yq_step $job "$copy" '.env.AWS_ACCESS_KEY_ID')" '${{ steps.aws.outputs.aws-access-key-id }}'
+	expect_eq "$(yq_step $job "$copy" '.env.AWS_SECRET_ACCESS_KEY')" '${{ steps.aws.outputs.aws-secret-access-key }}'
+	expect_eq "$(yq_step $job "$copy" '.env.AWS_SESSION_TOKEN')" '${{ steps.aws.outputs.aws-session-token }}'
+	expect_eq "$(yq_step $job "$copy" '.env.IMAGE_REPO')" '${{ needs.build.outputs.imageRepo }}'
+	# The copy step's 3 keys are the only reads of the publish login in the job.
+	expect_eq "$(publish_key_reads $job)" 3
+}
+
+@test "release.yml: no job or step env gets the publish account" {
+	# The account only feeds allowed-account-ids on the login steps; no script reads it. Each check looks at every
+	# env map in the workflow, job-level and step-level: first the names, then the values.
+	expect_eq "$(yq 'explode(.) | [.jobs[] | (.env, (.steps // [])[].env) | select(. != null) |
+		keys[] | select(. == "PUBLISH_ACCOUNT_ID")] | length' "$RELEASE")" 0
+	expect_eq "$(yq 'explode(.) | [.jobs[] | (.env, (.steps // [])[].env) | select(. != null) |
+		.[] | select(tag == "!!str") | select(test("publishAccountId"))] | length' "$RELEASE")" 0
 }
 
 @test "publish-version-tags: a final always() step removes any leftover DOCKER_CONFIG" {
@@ -459,17 +488,17 @@ $good"
 # --- public-image-integ ----------------------------------------------------------------------------------------------
 
 @test "public-image-integ: tests the public repo, pinned by build's digest, with the secrets passed by name" {
-	local block
-	block=$(job_block "$RELEASE" public-image-integ)
-	expect_eq "$(printf '%s\n' "$block" | needs_of | tr '\n' ' ')" "build publish-version-tags verify-image "
-	expect_eq "$(count_matching "$block" "^    if: github\\.repository == 'aws/secrets-store-csi-driver-provider-aws'$")" 1
-	expect_eq "$(count_matching "$block" '^    uses: \$/\.github/workflows/integ\.yml$')" 1
-	expect_eq "$(count_matching "$block" '^      imageRepo: \$\{\{ needs\.publish-version-tags\.outputs\.publicRepo \}\}$')" 1
-	expect_eq "$(count_matching "$block" '^      imageTagAmd64: \$\{\{ needs\.build\.outputs\.stageTag \}\}$')" 1
-	expect_eq "$(count_matching "$block" '^      imageTagArm64: \$\{\{ needs\.build\.outputs\.stageTag \}\}$')" 1
-	expect_eq "$(count_matching "$block" '^      imageDigest: \$\{\{ needs\.build\.outputs\.digest \}\}$')" 1
-	expect_eq "$(count_matching "$block" '^      ROLE_ARN: \$\{\{ secrets\.ROLE_ARN \}\}$')" 1
-	expect_eq "$(count_matching "$block" '^      POD_IDENTITY_ROLE_ARN: \$\{\{ secrets\.POD_IDENTITY_ROLE_ARN \}\}$')" 1
+	local job=public-image-integ
+	expect_eq "$(yq_job $job '.needs | join(" ")')" "build publish-version-tags verify-image"
+	expect_eq "$(yq_job $job '.if')" "github.repository == 'aws/secrets-store-csi-driver-provider-aws'"
+	expect_eq "$(yq_job $job '.uses')" '$/.github/workflows/integ.yml'
+	expect_eq "$(yq_job $job '.with.imageRepo')" '${{ needs.publish-version-tags.outputs.publicRepo }}'
+	expect_eq "$(yq_job $job '.with.imageTagAmd64')" '${{ needs.build.outputs.stageTag }}'
+	expect_eq "$(yq_job $job '.with.imageTagArm64')" '${{ needs.build.outputs.stageTag }}'
+	expect_eq "$(yq_job $job '.with.imageDigest')" '${{ needs.build.outputs.digest }}'
+	# Exactly these 2 secrets, by name (`secrets: inherit` is a string, so yq fails and the check does too).
+	expect_eq "$(yq_job $job '.secrets | to_entries | map(.key + "=" + .value) | join(" ")')" \
+		'ROLE_ARN=${{ secrets.ROLE_ARN }} POD_IDENTITY_ROLE_ARN=${{ secrets.POD_IDENTITY_ROLE_ARN }}'
 }
 
 @test "public-image-integ: build's stageTag is the first version tag, in real and practice runs" {
@@ -491,35 +520,46 @@ $good"
 # --- publish-alias-tags ----------------------------------------------------------------------------------------------
 
 @test "publish-alias-tags: needs, guard, environment, permissions and output" {
-	local block permissions
-	block=$(job_block "$RELEASE" publish-alias-tags)
-	expect_eq "$(printf '%s\n' "$block" | needs_of | tr '\n' ' ')" "build publish-version-tags verify-image public-image-integ "
-	expect_eq "$(count_matching "$block" "^    if: github\\.repository == 'aws/secrets-store-csi-driver-provider-aws'$")" 1
-	expect_eq "$(count_matching "$block" "^    environment: \\$\\{\\{ inputs\\.practice && 'sandbox' \\|\\| 'prod' \\}\\}$")" 1
-	permissions=$(printf '%s\n' "$block" | awk '/^    permissions:$/ { inside = 1; next } inside && /^    [^ ]/ { exit } inside')
-	expect_eq "$permissions" "      contents: read
-      id-token: write"
-	expect_eq "$(count_matching "$block" '^      previousDigests: \$\{\{ steps\.copy\.outputs\.previousDigests \}\}$')" 1
+	local job=publish-alias-tags
+	expect_eq "$(yq_job $job '.needs | join(" ")')" "build publish-version-tags verify-image public-image-integ"
+	expect_eq "$(yq_job $job '.if')" "github.repository == 'aws/secrets-store-csi-driver-provider-aws'"
+	expect_eq "$(yq_job $job '.environment')" "\${{ inputs.practice && 'sandbox' || 'prod' }}"
+	expect_eq "$(yq_job $job '.permissions | to_entries | map(.key + ": " + .value) | join(", ")')" \
+		"contents: read, id-token: write"
+	expect_eq "$(yq_job $job '.outputs | to_entries | map(.key + ": " + .value) | join(", ")')" \
+		'previousDigests: ${{ steps.copy.outputs.previousDigests }}'
 }
 
 @test "publish-alias-tags: checks the repo, then credentials, then freshness, then the alias write" {
-	local block repo tags accounts crane creds noenv fresh copy cleanup
-	block=$(job_block "$RELEASE" publish-alias-tags)
-	repo=$(step_line "$block" "Check the public repo is the one the version tags went to")
-	tags=$(step_line "$block" "Work out the public tags")
-	accounts=$(step_line "$block" "Check the role ARNs")
-	crane=$(step_line "$block" "Install crane")
-	creds=$(step_line "$block" "Get AWS credentials")
-	noenv=$(step_line "$block" "Check no AWS keys reached the job environment")
-	fresh=$(step_line "$block" "Check no newer release is published")
-	copy=$(step_line "$block" "Point the alias tags at the tested image")
-	cleanup=$(step_line "$block" "Remove any registry logins left behind")
-	if ! ((repo < tags && tags < accounts && accounts < crane && crane < creds && creds < noenv &&
-		noenv < fresh && fresh < copy && copy < cleanup)); then
-		echo "order: repo $repo, tags $tags, accounts $accounts, crane $crane, creds $creds, no-env $noenv, fresh $fresh, copy $copy, cleanup $cleanup"
-		return 1
-	fi
-	# Nothing runs between the freshness check and the alias writes.
-	expect_eq "$(printf '%s\n' "$block" | sed -n 's/^      - name: //p' | grep -A1 -xF "Check no newer release is published" | tail -n 1)" \
-		"Point the alias tags at the tested image"
+	local job=publish-alias-tags
+	# Every step, in order, so nothing runs between the freshness check and the alias writes.
+	expect_eq "$(yq_job $job '[.steps[].name] | join(", ")')" "Harden Runner, Checkout, \
+Check the public repo is the one the version tags went to, Work out the public tags, Check the role ARNs, \
+Install crane, Get AWS credentials, Check no AWS keys reached the job environment, \
+Check no newer release is published, Point the alias tags at the tested image, Remove any registry logins left behind"
+	# crane is installed with the shared script, before any AWS credentials exist, and the step has no env or with.
+	expect_eq "$(yq_step $job "Install crane" 'keys | join(" ")')" "name run"
+	expect_eq "$(yq_step $job "Install crane" '.run')" "bash .github/scripts/install-crane.sh"
+}
+
+@test "publish-alias-tags: the alias step takes the digest from build and the publish role's keys from step outputs" {
+	local job=publish-alias-tags creds="Get AWS credentials" fresh="Check no newer release is published"
+	local alias="Point the alias tags at the tested image" cleanup="Remove any registry logins left behind"
+	expect_eq "$(yq_step $job "$creds" '.with["role-to-assume"]')" '${{ vars.PUBLISH_ROLE_ARN }}'
+	expect_eq "$(yq_step $job "$creds" '.with["allowed-account-ids"]')" '${{ steps.accounts.outputs.publishAccountId }}'
+	expect_eq "$(yq_step $job "$creds" '.with["output-credentials"]')" true
+	expect_eq "$(yq_step $job "$creds" '.with["output-env-credentials"]')" false
+	# The freshness check reads anonymously, so it gets these and nothing else.
+	expect_eq "$(yq_step $job "$fresh" '.env | keys | join(" ")')" "PUBLIC_REPO PRACTICE VERSION"
+	expect_eq "$(yq_step $job "$alias" '.run')" "bash .github/scripts/publish-image.sh copy-alias-tags"
+	expect_eq "$(yq_step $job "$alias" '.env.DIGEST')" '${{ needs.build.outputs.digest }}'
+	expect_eq "$(yq_step $job "$alias" '.env.AWS_ACCESS_KEY_ID')" '${{ steps.aws.outputs.aws-access-key-id }}'
+	expect_eq "$(yq_step $job "$alias" '.env.AWS_SECRET_ACCESS_KEY')" '${{ steps.aws.outputs.aws-secret-access-key }}'
+	expect_eq "$(yq_step $job "$alias" '.env.AWS_SESSION_TOKEN')" '${{ steps.aws.outputs.aws-session-token }}'
+	expect_eq "$(yq_step $job "$alias" '.env.ALIAS_TAGS')" '${{ steps.tags.outputs.aliasTags }}'
+	expect_eq "$(yq_step $job "$alias" '.env.PREVIOUS_RELEASE_DIGEST')" '${{ steps.fresh.outputs.previousReleaseDigest }}'
+	# The alias step's 3 keys are the only reads of the publish login in the job.
+	expect_eq "$(publish_key_reads $job)" 3
+	expect_eq "$(yq_step $job "$cleanup" '.if')" 'always()'
+	expect_eq "$(yq_step $job "$cleanup" '.run')" 'rm -rf "${RUNNER_TEMP:?}"/dc.*'
 }

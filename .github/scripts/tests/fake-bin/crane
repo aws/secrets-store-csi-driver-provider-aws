@@ -5,7 +5,8 @@
 # and prints $FAKE_DIR/crane-tags, one tag per line as crane does. Tests make that file with crane_tags, from
 # fixtures/ecr-public-tags.txt (recorded with crane v0.22.1 `crane ls`, anonymous, on 2026-11-24) or made-up tags. With
 # $FAKE_DIR/crane-ls.exit, it prints a made-up error to stderr and exits with that status instead. This call needs no
-# DOCKER_CONFIG and is logged to $FAKE_DIR/crane.calls only.
+# DOCKER_CONFIG and is logged to $FAKE_DIR/crane.calls only. A `crane ls` run with the anonymous DOCKER_CONFIG below
+# is crane_read's (publish-image.sh check-fresh) and is handled like the other anonymous reads (key ls).
 #
 # And only the exact calls publish-image.sh makes:
 #   crane auth login <registry> -u AWS --password-stdin            reads the password from stdin into
@@ -20,6 +21,7 @@
 # from there, and an unset one would mean ~/.docker.
 #
 # And the anonymous reads of a public repo that crane_read (registry-lib.sh) makes:
+#   crane ls public.ecr.aws/<a>/<b>
 #   crane digest public.ecr.aws/<a>/<b>:<tag>
 #   crane manifest public.ecr.aws/<a>/<b>:<tag>   or   crane manifest public.ecr.aws/<a>/<b>@<digest>
 #   crane config public.ecr.aws/<a>/<b>@<digest>
@@ -28,7 +30,7 @@
 #
 # $FAKE_DIR/crane.routes has one line per request: "<key> <reply>[,<reply>...]". The Nth call with a key gets the
 # Nth reply (the last one repeats). Keys: login:<registry> (optional; no route means success),
-# config:linux/<arch>, copy:<tag>, manifest, tag:<tag> (publish-image.sh's calls); digest:<tag>,
+# config:linux/<arch>, copy:<tag>, manifest, tag:<tag> (publish-image.sh's calls); ls, digest:<tag>,
 # manifest:<tag or digest>, config:<digest> (the anonymous reads). A reply is $FAKE_DIR/crane/<reply>.out (stdout,
 # byte for byte), plus <reply>.err and <reply>.exit for a failure. The reply "signal:TERM" sends SIGTERM to the
 # calling script and exits 143, as if the job had been cancelled during that call. Messages are made up, not recorded.
@@ -44,7 +46,7 @@ violation() {
 	exit 99
 }
 
-if [[ "${1:-}" == ls ]]; then
+if [[ "${1:-}" == ls && "${DOCKER_CONFIG:-}" != */anonymous-docker-config ]]; then
 	echo "$*" >>"$FAKE_DIR/crane.calls"
 	if [[ $# -ne 2 || "$2" != public.ecr.aws/aws-secrets-manager/secrets-store-csi-driver-provider-aws ]]; then
 		violation "unexpected call: $*"
@@ -107,6 +109,11 @@ copy\ *)
 	[[ $# -eq 3 && "$2" =~ $STAGING_RE && "$3" =~ $PUBLIC_TAG_RE ]] || violation "unexpected copy arguments: $*"
 	key="copy:${3##*:}"
 	;;
+ls\ *)
+	need_anonymous true "$@"
+	[[ $# -eq 2 && "$2" =~ ^public\.ecr\.aws/[a-z0-9._-]+/[a-z0-9._-]+$ ]] || violation "unexpected ls arguments: $*"
+	key="ls"
+	;;
 digest\ *)
 	need_anonymous true "$@"
 	[[ $# -eq 2 && "$2" =~ $PUBLIC_TAG_RE ]] || violation "unexpected digest arguments: $*"
@@ -130,6 +137,7 @@ manifest\ *)
 	fi
 	;;
 tag\ *)
+	need_anonymous false "$@"
 	[[ $# -eq 3 && "$2" =~ $PUBLIC_DIGEST_RE && "$3" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]] ||
 		violation "unexpected tag arguments: $*"
 	key="tag:$3"

@@ -18,12 +18,13 @@ PUBLISH_ARN=arn:aws:iam::$PUBLISH_ACCOUNT:role/ExamplePublishRole
 OTHER_DIGEST=sha256:1111111111111111111111111111111111111111111111111111111111111111
 OLDER_DIGEST=sha256:2222222222222222222222222222222222222222222222222222222222222222
 ALIASES="rehearsal-7-latest-amd64 rehearsal-7-latest-arm64 rehearsal-7-latest-linux-amd64 rehearsal-7-latest-linux-arm64 rehearsal-7-3 rehearsal-7-latest"
-TIMEOUTS="--output json --cli-read-timeout 30 --cli-connect-timeout 10"
-PUBLIC_ARGS="--registry-id $PUBLISH_ACCOUNT --repository-name secrets-store-csi-driver-provider-aws --region us-east-1"
+REAL_ALIASES="latest-amd64 latest-arm64 latest-linux-amd64 latest-linux-arm64 3 latest"
 LABEL=com.amazonaws.secrets-store-csi-driver-provider-aws.release.mode
 
 setup() {
 	common_setup
+	# The anonymous-read fakes and their named error replies (denied, throttled, ...).
+	reads_setup
 	mkdir -p "$FAKE_DIR/aws" "$FAKE_DIR/crane"
 	local file
 	for file in aws.routes aws.calls aws.keys aws-public.calls order.log crane.routes crane.calls crane.keys \
@@ -42,14 +43,16 @@ setup() {
 
 	export PRACTICE=true PUBLIC_REPO=$SANDBOX VERSION_TAGS="rehearsal-7 rehearsal-7-linux-amd64 rehearsal-7-linux-arm64"
 	export IMAGE_REPO=$STAGING_REPO STAGING_PULL_ROLE_ARN=$PULL_ARN PUBLISH_ROLE_ARN=$PUBLISH_ARN
-	export PUBLISH_ACCOUNT_ID=$PUBLISH_ACCOUNT AWS_RETRY_MODE=standard AWS_MAX_ATTEMPTS=5 REGISTRY_RETRY_SCALE=0
+	# A short deadline, so a test that breaks a public read fails in seconds instead of retrying for minutes.
+	export AWS_RETRY_MODE=standard AWS_MAX_ATTEMPTS=5 REGISTRY_RETRY_SCALE=0 REGISTRY_DEADLINE=20
+	unset DOCKER_AUTH_CONFIG REGISTRY_AUTH_FILE
 	unset $CREDENTIAL_VARS
 	export AWS_ACCESS_KEY_ID=AKIAPUBLISHMARKER AWS_SECRET_ACCESS_KEY=SECRETPUBLISHMARKER
 	export AWS_SESSION_TOKEN=TOKENPUBLISHMARKER
 	export STAGING_PULL_ACCESS_KEY_ID=AKIAPULLMARKER STAGING_PULL_SECRET_ACCESS_KEY=SECRETPULLMARKER
 	export STAGING_PULL_SESSION_TOKEN=TOKENPULLMARKER
 	export GITHUB_OUTPUT="$BATS_TEST_TMPDIR/github_output"
-	export VERSION=3.1.4 ALIAS_TAGS=$ALIASES REGISTRY_URL=$ECR REGISTRY_PACE_SECONDS=0
+	export VERSION=3.1.4 ALIAS_TAGS=$ALIASES
 	unset PREVIOUS_RELEASE_DIGEST
 	: >"$GITHUB_OUTPUT"
 }
@@ -106,25 +109,17 @@ aws_error() {
 	echo 254 >"$FAKE_DIR/aws/$1.exit"
 }
 
-# public_found <name> <digest> : ecr-public describe-images finds one image with that digest.
-public_found() {
-	aws_reply "$1" "$(jq -n --arg d "$2" --arg a "$PUBLISH_ACCOUNT" '
-		{imageDetails: [{registryId: $a, repositoryName: "secrets-store-csi-driver-provider-aws", imageDigest: $d,
-			imageTags: ["some-tag"], imageSizeInBytes: 1607,
-			imageManifestMediaType: "application/vnd.oci.image.index.v1+json"}]}')"
-}
-
-# The replies every test can name: absent, ours (DIGEST), foreign (OTHER_DIGEST) and older (OLDER_DIGEST).
+# The replies to a public tag read (anonymous `crane digest`) every test can name: absent (crane v0.22.1's error for
+# a missing tag, as recorded 11-30), ours (DIGEST), foreign (OTHER_DIGEST) and older (OLDER_DIGEST).
 public_replies() {
-	aws_error absent ImageNotFoundException DescribeImages \
-		"The image with imageId {imageDigest:'null', imageTag:'x'} does not exist within the repository"
-	public_found ours "$DIGEST"
-	public_found foreign "$OTHER_DIGEST"
-	public_found older "$OLDER_DIGEST"
+	read_error absent "Error: GET https://public.ecr.aws/v2/x/y/manifests/z: MANIFEST_UNKNOWN: Requested image not found"
+	echo "$DIGEST" >"$FAKE_DIR/crane/ours.out"
+	echo "$OTHER_DIGEST" >"$FAKE_DIR/crane/foreign.out"
+	echo "$OLDER_DIGEST" >"$FAKE_DIR/crane/older.out"
 }
 
-# tag_route <tag> <reply>[,<reply>...] : the replies to describe-images for one public tag, in call order.
-tag_route() { aws_route "public:describe-images:imageTag=$1" "$2"; }
+# tag_route <tag> <reply>[,<reply>...] : the replies to `crane digest` of one public tag, in call order.
+tag_route() { crane_route "digest:$1" "$2"; }
 
 # staging_tags <tag>... : the staging repo's describe-images by DIGEST finds these tags on it.
 staging_tags() {
@@ -188,14 +183,21 @@ crane_writes() {
 	awk '$1 == "copy" { n = split($3, a, ":"); print "copy " a[n] }' "$FAKE_DIR/crane.calls"
 }
 
-public_describes() { grep -c "^ecr-public describe-images " "$FAKE_DIR/aws-public.calls" || true; }
+# Number of public tag reads (crane digest), all tags or one.
+public_reads() { grep -c "^digest " "$FAKE_DIR/crane.calls" || true; }
+reads_of() { grep -c "^digest .*:$1\$" "$FAKE_DIR/crane.calls" || true; }
+
+# Every public tag read ran anonymously (the fake checks the config itself), none with a login.
+expect_reads_anonymous() {
+	expect_eq "$(paste -d' ' "$FAKE_DIR/crane.keys" "$FAKE_DIR/crane.docker-config" |
+		awk '$1 ~ /^(digest|ls)/ && $2 !~ /\/anonymous-docker-config$/' | wc -l | tr -d ' ')" 0
+}
 
 # Nothing in the public repo was read: no tag lookup and no manifest read (the logins are allowed).
 expect_no_public_reads() {
-	expect_eq "$(public_describes)" 0
+	expect_eq "$(public_reads)" 0
 	expect_eq "$(grep -c '^manifest ' "$FAKE_DIR/crane.calls" || true)" 0
 }
-describes_of() { grep -c "^ecr-public describe-images .* imageTag=$1 " "$FAKE_DIR/aws-public.calls" || true; }
 
 # order.log, one short line per call: "aws <service> <operation> [image id] key=<key>" or "crane <sub> <last arg>".
 order_summary() {
@@ -272,12 +274,13 @@ y" " arn:aws:iam::$PUBLISH_ACCOUNT:role/x"; do
 
 # --- precheck-version-tags ---------------------------------------------------------------------------------------
 
-@test "precheck: every tag free passes, after reading all three, with the publish credentials" {
+@test "precheck: every tag free passes, after reading all three anonymously by web address, with no AWS call" {
 	local tag
 	public_replies
 	for tag in $(tags); do
 		tag_route "$tag" absent
 	done
+	unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_RETRY_MODE AWS_MAX_ATTEMPTS
 	publish precheck-version-tags
 	expect_status 0
 	has_line "✔ target $SANDBOX (practice run, not the production repo)"
@@ -285,11 +288,13 @@ y" " arn:aws:iam::$PUBLISH_ACCOUNT:role/x"; do
 	has_line "✔ rehearsal-7-linux-amd64 is free"
 	has_line "✔ rehearsal-7-linux-arm64 is free"
 	has_line "✔ all version tags are free or already on $DIGEST"
-	expect_eq "$(cat "$FAKE_DIR/aws-public.calls")" "ecr-public describe-images $PUBLIC_ARGS --image-ids imageTag=rehearsal-7 $TIMEOUTS | retry=standard,5
-ecr-public describe-images $PUBLIC_ARGS --image-ids imageTag=rehearsal-7-linux-amd64 $TIMEOUTS | retry=standard,5
-ecr-public describe-images $PUBLIC_ARGS --image-ids imageTag=rehearsal-7-linux-arm64 $TIMEOUTS | retry=standard,5"
-	expect_eq "$(order_summary | awk '{ print $NF }' | sort -u)" "key=AKIAPUBLISHMARKER"
-	expect_eq "$(count_lines "$FAKE_DIR/crane.calls")" 0
+	# One read per tag: a missing tag is an answer, not retried.
+	expect_eq "$(cat "$FAKE_DIR/crane.calls")" "digest $SANDBOX:rehearsal-7
+digest $SANDBOX:rehearsal-7-linux-amd64
+digest $SANDBOX:rehearsal-7-linux-arm64"
+	expect_reads_anonymous
+	lacks_text MANIFEST_UNKNOWN
+	expect_eq "$(grep -c '^aws ' "$FAKE_DIR/order.log" || true)" 0
 	expect_clean
 }
 
@@ -325,7 +330,7 @@ ecr-public describe-images $PUBLIC_ARGS --image-ids imageTag=rehearsal-7-linux-a
 		has_line "✘ $tag already points at $OTHER_DIGEST, not $DIGEST"
 		has_line "✘ nothing was written; public tags can't be moved by this workflow, so start a new practice run"
 		lacks_text "✔ all version tags"
-		expect_eq "$(public_describes)" 3
+		expect_eq "$(public_reads)" 3
 	done
 }
 
@@ -343,7 +348,9 @@ ecr-public describe-images $PUBLIC_ARGS --image-ids imageTag=rehearsal-7-linux-a
 	has_line "✔ 3.1.5-linux-amd64 is free"
 	has_line "✔ 3.1.5-linux-arm64 is free"
 	has_line "✔ all version tags are free or already on $DIGEST"
-	expect_eq "$(public_describes)" 3
+	expect_eq "$(grep '^digest ' "$FAKE_DIR/crane.calls")" "digest $PROD:3.1.5
+digest $PROD:3.1.5-linux-amd64
+digest $PROD:3.1.5-linux-arm64"
 }
 
 @test "precheck: a real run's tag on another digest says to release a new version" {
@@ -360,13 +367,11 @@ ecr-public describe-images $PUBLIC_ARGS --image-ids imageTag=rehearsal-7-linux-a
 	lacks_text "start a new practice run"
 }
 
-@test "precheck: a reply without exactly one image with a digest fails" {
+@test "precheck: a reply that is not one digest fails" {
 	local reply
-	for reply in '{"imageDetails": []}' \
-		'{"imageDetails": [{"imageDigest": "'"$DIGEST"'"}, {"imageDigest": "'"$OTHER_DIGEST"'"}]}' \
-		'{"imageDetails": [{"imageDigest": 5}]}' '{"imageDetails": [{"imageDigest": "sha256:1"}]}'; do
+	for reply in "" "sha256:1" "$DIGEST"$'\n'"$OTHER_DIGEST" "SHA256:${DIGEST#sha256:}" " $DIGEST"; do
 		setup
-		aws_reply odd "$reply"
+		printf '%s\n' "$reply" >"$FAKE_DIR/crane/odd.out"
 		tag_route rehearsal-7 odd
 		publish precheck-version-tags
 		expect_status 1
@@ -376,16 +381,16 @@ ecr-public describe-images $PUBLIC_ARGS --image-ids imageTag=rehearsal-7-linux-a
 }
 
 @test "precheck: any other error fails, never 'free'" {
-	aws_error denied AccessDeniedException DescribeImages "User is not authorized to perform ecr-public:DescribeImages"
 	tag_route rehearsal-7 denied
 	publish precheck-version-tags
 	expect_status 1
-	has_line "✘ could not read rehearsal-7 in $SANDBOX (exit 254)"
+	has_line "  Error: GET https://public.ecr.aws/v2/x/y/manifests/z: DENIED: made-up access denied"
+	has_line "✘ could not read rehearsal-7 in $SANDBOX (see the error above)"
 	lacks_text "free"
-	expect_eq "$(public_describes)" 1
+	expect_eq "$(public_reads)" 1
 }
 
-@test "precheck: a target of the wrong mode is refused before any AWS call" {
+@test "precheck: a target of the wrong mode is refused before any read" {
 	export PUBLIC_REPO=$PROD
 	publish precheck-version-tags
 	expect_status 1
@@ -401,7 +406,7 @@ ecr-public describe-images $PUBLIC_ARGS --image-ids imageTag=rehearsal-7-linux-a
 	expect_eq "$(count_lines "$FAKE_DIR/order.log")" 0
 }
 
-@test "precheck: version tags of the wrong shape or mode are refused before any AWS call" {
+@test "precheck: version tags of the wrong shape or mode are refused before any read" {
 	local value
 	for value in "rehearsal-7 rehearsal-7-linux-amd64" "rehearsal-7 rehearsal-7-linux-arm64 rehearsal-7-linux-amd64" \
 		"rehearsal-7  rehearsal-7-linux-amd64 rehearsal-7-linux-arm64" \
@@ -430,10 +435,9 @@ ecr-public describe-images $PUBLIC_ARGS --image-ids imageTag=rehearsal-7-linux-a
 	expect_eq "$(count_lines "$FAKE_DIR/order.log")" 0
 }
 
-@test "precheck: a bad digest, or a bad or unset account or retry setting, is refused before any AWS call" {
+@test "precheck: a bad digest or deadline is refused before any read" {
 	local setting
-	for setting in DIGEST=sha256:abc DIGEST= PUBLISH_ACCOUNT_ID= PUBLISH_ACCOUNT_ID=12345 \
-		"PUBLISH_ACCOUNT_ID=$PUBLISH_ACCOUNT " AWS_RETRY_MODE= AWS_MAX_ATTEMPTS=; do
+	for setting in DIGEST=sha256:abc DIGEST= REGISTRY_DEADLINE=x REGISTRY_DEADLINE=0600; do
 		setup
 		export "${setting?}"
 		publish precheck-version-tags
@@ -457,7 +461,8 @@ ecr-public describe-images $PUBLIC_ARGS --image-ids imageTag=rehearsal-7-linux-a
 	expect_eq "$(cat "$GITHUB_OUTPUT")" "publicRepo=$SANDBOX"
 	expect_clean
 	# Each aws call runs with the right role's credentials. The mode check comes after the staging login it
-	# needs and before the first public write; each tag is re-checked right before its write and read back after.
+	# needs and before the first public write; each tag is re-checked right before its write and read back after,
+	# anonymously, by the same address the copy writes to.
 	expect_eq "$(order_summary)" "aws ecr get-login-password key=AKIAPULLMARKER
 crane login $STAGING_REGISTRY
 aws ecr-public get-login-password key=AKIAPUBLISHMARKER
@@ -465,16 +470,17 @@ crane login public.ecr.aws
 aws ecr describe-images imageDigest=$DIGEST key=AKIAPULLMARKER
 crane config $STAGING_REPO@$DIGEST
 crane config $STAGING_REPO@$DIGEST
-aws ecr-public describe-images imageTag=rehearsal-7 key=AKIAPUBLISHMARKER
+crane digest $SANDBOX:rehearsal-7
 crane copy $SANDBOX:rehearsal-7
-aws ecr-public describe-images imageTag=rehearsal-7 key=AKIAPUBLISHMARKER
-aws ecr-public describe-images imageTag=rehearsal-7-linux-amd64 key=AKIAPUBLISHMARKER
+crane digest $SANDBOX:rehearsal-7
+crane digest $SANDBOX:rehearsal-7-linux-amd64
 crane copy $SANDBOX:rehearsal-7-linux-amd64
-aws ecr-public describe-images imageTag=rehearsal-7-linux-amd64 key=AKIAPUBLISHMARKER
-aws ecr-public describe-images imageTag=rehearsal-7-linux-arm64 key=AKIAPUBLISHMARKER
+crane digest $SANDBOX:rehearsal-7-linux-amd64
+crane digest $SANDBOX:rehearsal-7-linux-arm64
 crane copy $SANDBOX:rehearsal-7-linux-arm64
-aws ecr-public describe-images imageTag=rehearsal-7-linux-arm64 key=AKIAPUBLISHMARKER
+crane digest $SANDBOX:rehearsal-7-linux-arm64
 crane manifest $SANDBOX@$DIGEST"
+	expect_reads_anonymous
 }
 
 @test "copy: a real run copies the X.Y.Z tags to the production repo" {
@@ -526,7 +532,7 @@ copy $STAGING_REPO@$DIGEST $PROD:3.1.5-linux-arm64"
 	expect_status 1
 	has_line "✘ rehearsal-7-linux-amd64 now points at $OTHER_DIGEST, not $DIGEST; stopping"
 	expect_eq "$(crane_writes)" "copy rehearsal-7"
-	expect_eq "$(describes_of rehearsal-7-linux-arm64)" 0
+	expect_eq "$(reads_of rehearsal-7-linux-arm64)" 0
 	expect_eq "$(cat "$GITHUB_OUTPUT")" ""
 	expect_clean
 }
@@ -537,7 +543,7 @@ copy $STAGING_REPO@$DIGEST $PROD:3.1.5-linux-arm64"
 	publish copy-version-tags
 	expect_status 1
 	has_line "✘ after the write, rehearsal-7 points at $OTHER_DIGEST, not $DIGEST; stopping"
-	expect_eq "$(describes_of rehearsal-7)" 2
+	expect_eq "$(reads_of rehearsal-7)" 2
 	expect_eq "$(crane_writes)" "copy rehearsal-7"
 	expect_eq "$(cat "$GITHUB_OUTPUT")" ""
 	expect_clean
@@ -549,7 +555,7 @@ copy $STAGING_REPO@$DIGEST $PROD:3.1.5-linux-arm64"
 	publish copy-version-tags
 	expect_status 1
 	has_line "✘ after 6 reads, rehearsal-7 still reads as absent, not $DIGEST"
-	expect_eq "$(describes_of rehearsal-7)" 7
+	expect_eq "$(reads_of rehearsal-7)" 7
 	expect_eq "$(crane_writes)" "copy rehearsal-7"
 	expect_clean
 }
@@ -565,8 +571,8 @@ copy $STAGING_REPO@$DIGEST $PROD:3.1.5-linux-arm64"
 	has_line "  PUT https://public.ecr.aws/v2/x/manifests/rehearsal-7-linux-amd64: DENIED"
 	expect_eq "$(crane_writes)" "copy rehearsal-7
 copy rehearsal-7-linux-amd64"
-	expect_eq "$(describes_of rehearsal-7-linux-amd64)" 1
-	expect_eq "$(describes_of rehearsal-7-linux-arm64)" 0
+	expect_eq "$(reads_of rehearsal-7-linux-amd64)" 1
+	expect_eq "$(reads_of rehearsal-7-linux-arm64)" 0
 	expect_eq "$(cat "$GITHUB_OUTPUT")" ""
 	expect_clean
 }
@@ -766,41 +772,131 @@ copy rehearsal-7-linux-arm64"
 
 # --- check-fresh -------------------------------------------------------------------------------------------------
 
-# releases <tag>=<digest>... : the production repo's describe-images listing, one image per tag.
+# releases <tag>... : the production repo's tag list (`crane ls`), one tag per line. No arguments: the recorded
+# ECR Public tags (fixtures/ecr-public-tags.txt, newest release 3.2.0).
 releases() {
-	aws_reply listing "$(jq -n '{imageDetails: [$ARGS.positional[] | split("=") |
-		{imageDigest: .[1], imageTags: [.[0]]}]}' --args "$@")"
-	aws_route public:describe-images listing
+	if (($# == 0)); then
+		read_reply listing "$FIXTURES/ecr-public-tags.txt"
+	else
+		printf '%s\n' "$@" >"$FAKE_DIR/crane/listing.out"
+	fi
+	crane_route ls listing
 }
 
-@test "check-fresh: a higher release stops the run" {
+# check-fresh needs no AWS credentials or settings in either mode.
+no_aws() { unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_RETRY_MODE AWS_MAX_ATTEMPTS; }
+
+@test "check-fresh: a higher release stops the run, in either mode" {
 	real_run
-	releases "3.1.4=$OLDER_DIGEST" "3.2.0=$OTHER_DIGEST" "latest=$OTHER_DIGEST"
+	no_aws
+	releases 3.1.4 3.1.5 3.2.0 latest
 	VERSION=3.1.5 publish check-fresh
+	expect_status 1
+	has_line "✘ a newer release (3.2.0) exists; refusing to move aliases backwards"
+	expect_eq "$(cat "$GITHUB_OUTPUT")" ""
+	expect_eq "$(cat "$FAKE_DIR/crane.calls")" "ls $PROD"
+
+	setup
+	no_aws
+	releases
+	VERSION=3.1.9 publish check-fresh
 	expect_status 1
 	has_line "✘ a newer release (3.2.0) exists; refusing to move aliases backwards"
 	expect_eq "$(cat "$GITHUB_OUTPUT")" ""
 }
 
-@test "check-fresh: a listing of only older releases passes and names the previous release's digest" {
+# The listing has VERSION (3.1.5) itself, so counting it as higher would fail this test.
+@test "check-fresh: a real run with only older releases passes and reads the previous release's digest" {
 	real_run
-	releases "3.1.4=$OLDER_DIGEST" "3.0.1=$OTHER_DIGEST" "3.1.4-linux-amd64=$OLDER_DIGEST"
+	no_aws
+	releases 3.1.4 3.0.1 3.1.4-linux-amd64 3.1.5 3.1.5-linux-amd64 latest
+	tag_route 3.1.4 older
+	public_replies
 	VERSION=3.1.5 publish check-fresh
 	expect_status 0
 	has_line "✔ no release higher than 3.1.5 is published; the one before it is 3.1.4 ($OLDER_DIGEST)"
 	expect_eq "$(cat "$GITHUB_OUTPUT")" "previousReleaseDigest=$OLDER_DIGEST"
-	expect_eq "$(cat "$FAKE_DIR/aws-public.calls")" "ecr-public describe-images $PUBLIC_ARGS $TIMEOUTS | retry=standard,5"
+	# Both reads anonymous, by the production repo's web address; no AWS call.
+	expect_eq "$(cat "$FAKE_DIR/crane.calls")" "ls $PROD
+digest $PROD:3.1.4"
+	expect_reads_anonymous
+	expect_eq "$(grep -c '^aws ' "$FAKE_DIR/order.log" || true)" 0
+	expect_clean
 }
 
-@test "check-fresh: a failed read stops the run" {
-	real_run
-	aws_error denied AccessDeniedException DescribeImages "User is not authorized to perform ecr-public:DescribeImages"
-	aws_route public:describe-images denied
-	publish check-fresh
-	expect_status 1
-	has_line "✘ could not list the images in $PROD (exit 254)"
-	expect_eq "$(cat "$GITHUB_OUTPUT")" ""
+@test "check-fresh: a practice run reads the production repo's tags anonymously and names no digest" {
+	no_aws
+	releases
+	VERSION=3.2.1 publish check-fresh
+	expect_status 0
+	has_line "✔ no release higher than 3.2.1 is published; the one before it is 3.2.0"
+	expect_eq "$(cat "$GITHUB_OUTPUT")" "previousReleaseDigest="
+	expect_eq "$(cat "$FAKE_DIR/crane.calls")" "ls $PROD"
+	expect_reads_anonymous
 	expect_clean
+}
+
+@test "check-fresh: a real run stops if VERSION is not in the production repo's tag list" {
+	local listing
+	for listing in "3.1.4 3.0.1" "" "3.1.5-linux-amd64 3.1.5-linux-arm64"; do
+		setup
+		real_run
+		no_aws
+		if [[ -z "$listing" ]]; then
+			# An empty list (releases with no arguments is the recorded one).
+			: >"$FAKE_DIR/crane/listing.out"
+			crane_route ls listing
+		else
+			# shellcheck disable=SC2086 # split into tags on purpose
+			releases $listing
+		fi
+		VERSION=3.1.5 publish check-fresh
+		expect_status 1
+		has_line "✘ 3.1.5 is not in the tag list of $PROD, so the list can't be trusted; no alias was moved"
+		expect_eq "$(cat "$GITHUB_OUTPUT")" ""
+		expect_eq "$(cat "$FAKE_DIR/crane.calls")" "ls $PROD"
+	done
+}
+
+@test "check-fresh: a failed read stops the run, in either mode" {
+	local practice
+	for practice in true false; do
+		setup
+		if [[ "$practice" == false ]]; then
+			real_run
+		fi
+		no_aws
+		crane_route ls ls-denied
+		VERSION=3.1.5 publish check-fresh
+		expect_status 1
+		has_line "  $(cat "$FAKE_DIR/crane/ls-denied.err")"
+		has_line "  crane ls $PROD failed in a way a retry won't fix; not retrying"
+		has_line "✘ could not read the tags of $PROD (see the error above)"
+		expect_eq "$(cat "$GITHUB_OUTPUT")" ""
+		expect_eq "$(cat "$FAKE_DIR/crane.calls")" "ls $PROD"
+		expect_clean
+	done
+}
+
+@test "check-fresh: a real run stops if the previous release can't be read" {
+	local reply
+	for reply in absent denied odd; do
+		setup
+		real_run
+		no_aws
+		public_replies
+		echo "not a digest" >"$FAKE_DIR/crane/odd.out"
+		releases 3.1.4 3.1.5
+		tag_route 3.1.4 "$reply"
+		VERSION=3.1.5 publish check-fresh
+		expect_status 1
+		case "$reply" in
+		absent) has_line "✘ 3.1.4 is in the tag list of $PROD, but reading it finds no such tag" ;;
+		denied) has_line "✘ could not read 3.1.4 in $PROD (see the error above)" ;;
+		odd) has_line "✘ could not read 3.1.4 in $PROD (unexpected reply)" ;;
+		esac
+		expect_eq "$(cat "$GITHUB_OUTPUT")" ""
+	done
 }
 
 # --- copy-alias-tags ---------------------------------------------------------------------------------------------
@@ -818,23 +914,83 @@ alias_routes() {
 	done
 }
 
-# The aliases crane wrote, in order.
-crane_tags() { awk '$1 == "tag" { print $3 }' "$FAKE_DIR/crane.calls"; }
+# The alias writes crane made, in order, as "tag <repo>@<digest> <alias>".
+alias_writes() { grep '^tag ' "$FAKE_DIR/crane.calls" || true; }
+
+# The alias names crane wrote, in order, on one line.
+aliases_written() { alias_writes | awk '{ print $3 }' | tr '\n' ' '; }
+
+# expected_writes <repo> <alias>... : the alias_writes lines for pointing these aliases at DIGEST in <repo>.
+expected_writes() {
+	local repo=$1 tag
+	shift
+	for tag in "$@"; do
+		echo "tag $repo@$DIGEST $tag"
+	done
+}
 
 @test "copy-alias-tags: writes every alias in order, latest last, then reads all six back again" {
-	local tag expected="describe-images imageTag=rehearsal-7-latest"
+	local tag expected="crane digest $SANDBOX:rehearsal-7-latest"
 	alias_routes
 	publish copy-alias-tags
 	expect_status 0
-	expect_eq "$(crane_tags | tr '\n' ' ')" "$ALIASES "
+	# shellcheck disable=SC2086 # split into tags on purpose
+	expect_eq "$(alias_writes)" "$(expected_writes "$SANDBOX" $ALIASES)"
 	# After the latest write: its read-back, one more read of each alias, and nothing else.
 	for tag in $ALIASES; do
-		expected="$expected"$'\n'"describe-images imageTag=$tag"
+		expected="$expected"$'\n'"crane digest $SANDBOX:$tag"
 	done
-	expect_eq "$(order_summary | awk 'f { print $3, $4 } /^crane tag rehearsal-7-latest$/ { f = 1 }')" "$expected"
+	expect_eq "$(order_summary | awk 'f { print } /^crane tag rehearsal-7-latest$/ { f = 1 }')" "$expected"
+	expect_reads_anonymous
 	expect_eq "$(cat "$GITHUB_OUTPUT")" "previousDigests=[null]"
 	has_line "✔ every alias of $SANDBOX points at $DIGEST: $ALIASES"
 	expect_clean
+}
+
+@test "copy-alias-tags: a real run points the real aliases at DIGEST in the production repo" {
+	real_run
+	export ALIAS_TAGS=$REAL_ALIASES ALIASES=$REAL_ALIASES PREVIOUS_RELEASE_DIGEST=$OLDER_DIGEST
+	alias_routes
+	publish copy-alias-tags
+	expect_status 0
+	# shellcheck disable=SC2086 # split into tags on purpose
+	expect_eq "$(alias_writes)" "$(expected_writes "$PROD" $REAL_ALIASES)"
+	expect_eq "$(cat "$GITHUB_OUTPUT")" "previousDigests=[null,\"$OLDER_DIGEST\"]"
+	has_line "✔ every alias of $PROD points at $DIGEST: $REAL_ALIASES"
+	expect_clean
+}
+
+@test "copy-alias-tags: a run of the wrong mode, or aliases of the wrong mode, is refused before any read or write" {
+	# A practice run aimed at the production repo.
+	alias_routes
+	export PUBLIC_REPO=$PROD
+	publish copy-alias-tags
+	expect_status 1
+	has_line "✘ a practice run must not publish to the production repo $PROD"
+	expect_eq "$(count_lines "$FAKE_DIR/order.log")" 0
+
+	# The real alias names in a practice run.
+	setup
+	alias_routes
+	export ALIAS_TAGS=$REAL_ALIASES
+	publish copy-alias-tags
+	expect_status 1
+	has_line "✘ practice run, but the alias tags $(printf '%q' "$REAL_ALIASES") are not rehearsal-<run id>- tags"
+	expect_eq "$(count_lines "$FAKE_DIR/order.log")" 0
+
+	# Rehearsal names, or latest out of place, in a real run.
+	local value
+	for value in "$ALIASES" "latest latest-amd64 latest-arm64 latest-linux-amd64 latest-linux-arm64 3" \
+		"latest-amd64 latest-arm64 latest-linux-amd64 latest-linux-arm64 latest 3"; do
+		setup
+		real_run
+		alias_routes
+		export ALIAS_TAGS=$value
+		publish copy-alias-tags
+		expect_status 1
+		has_line "✘ ALIAS_TAGS $(printf '%q' "$value") is not the six alias tags, latest last"
+		expect_eq "$(count_lines "$FAKE_DIR/order.log")" 0
+	done
 }
 
 @test "copy-alias-tags: a re-run skips the aliases already on the build digest" {
@@ -846,7 +1002,7 @@ crane_tags() { awk '$1 == "tag" { print $3 }' "$FAKE_DIR/crane.calls"; }
 	publish copy-alias-tags
 	expect_status 0
 	has_line "✔ rehearsal-7-latest-arm64 already points at $DIGEST"
-	expect_eq "$(crane_tags | tr '\n' ' ')" "rehearsal-7-latest-linux-arm64 rehearsal-7-3 rehearsal-7-latest "
+	expect_eq "$(alias_writes)" "$(expected_writes "$SANDBOX" rehearsal-7-latest-linux-arm64 rehearsal-7-3 rehearsal-7-latest)"
 	expect_eq "$(cat "$GITHUB_OUTPUT")" "previousDigests=[null]"
 }
 
@@ -855,8 +1011,8 @@ crane_tags() { awk '$1 == "tag" { print $3 }' "$FAKE_DIR/crane.calls"; }
 	crane_route tag:rehearsal-7-latest-linux-amd64 signal:TERM
 	publish copy-alias-tags
 	expect_status 143
-	expect_eq "$(crane_tags | tr '\n' ' ')" "rehearsal-7-latest-amd64 rehearsal-7-latest-arm64 rehearsal-7-latest-linux-amd64 "
-	expect_eq "$(describes_of rehearsal-7-latest)" 1
+	expect_eq "$(alias_writes)" "$(expected_writes "$SANDBOX" rehearsal-7-latest-amd64 rehearsal-7-latest-arm64 rehearsal-7-latest-linux-amd64)"
+	expect_eq "$(reads_of rehearsal-7-latest)" 1
 	expect_clean
 }
 
@@ -866,7 +1022,8 @@ crane_tags() { awk '$1 == "tag" { print $3 }' "$FAKE_DIR/crane.calls"; }
 	publish copy-alias-tags
 	expect_status 1
 	has_line "✘ after the write, rehearsal-7-latest-amd64 points at $OTHER_DIGEST, not $DIGEST; stopping"
-	expect_eq "$(crane_tags | wc -l | tr -d ' ')" 6
+	# shellcheck disable=SC2086 # split into tags on purpose
+	expect_eq "$(alias_writes)" "$(expected_writes "$SANDBOX" $ALIASES)"
 	expect_clean
 }
 
@@ -879,7 +1036,7 @@ crane_tags() { awk '$1 == "tag" { print $3 }' "$FAKE_DIR/crane.calls"; }
 	publish copy-alias-tags
 	expect_status 0
 	expect_eq "$(cat "$GITHUB_OUTPUT")" "previousDigests=[null,\"$OLDER_DIGEST\"]"
-	expect_eq "$(describes_of rehearsal-7-latest-amd64)" 5
+	expect_eq "$(reads_of rehearsal-7-latest-amd64)" 5
 	has_line "  read back rehearsal-7-latest-amd64 (attempt 2): $OLDER_DIGEST"
 	has_line "  read back rehearsal-7-latest-amd64 (attempt 3): $DIGEST"
 }

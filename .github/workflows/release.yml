@@ -370,8 +370,8 @@ jobs:
         with:
           role-to-assume: ${{ vars.PUBLISH_ROLE_ARN }}
           role-session-name: ascp-publish-${{ github.run_id }}-${{ github.run_attempt }}
-          # ECR Public's auth and the CLI's ecr-public commands use us-east-1 (it also has a us-west-2 endpoint,
-          # not used here).
+          # ECR Public's auth (aws ecr-public get-login-password) uses us-east-1 (it also has a us-west-2
+          # endpoint, not used here).
           aws-region: us-east-1
           allowed-account-ids: ${{ steps.accounts.outputs.publishAccountId }}
           mask-aws-account-id: false
@@ -398,14 +398,10 @@ jobs:
       - name: Check the version tags are free
         run: bash .github/scripts/publish-image.sh precheck-version-tags
         env:
-          AWS_ACCESS_KEY_ID: ${{ steps.aws.outputs.aws-access-key-id }}
-          AWS_SECRET_ACCESS_KEY: ${{ steps.aws.outputs.aws-secret-access-key }}
-          AWS_SESSION_TOKEN: ${{ steps.aws.outputs.aws-session-token }}
           PUBLIC_REPO: ${{ vars.PUBLIC_REPO }}
           PRACTICE: ${{ inputs.practice }}
           DIGEST: ${{ needs.build.outputs.digest }}
           VERSION_TAGS: ${{ steps.tags.outputs.versionTags }}
-          PUBLISH_ACCOUNT_ID: ${{ steps.accounts.outputs.publishAccountId }}
 
       - name: Copy the tested image to the version tags
         id: copy
@@ -418,7 +414,6 @@ jobs:
           PRACTICE: ${{ inputs.practice }}
           DIGEST: ${{ needs.build.outputs.digest }}
           VERSION_TAGS: ${{ steps.tags.outputs.versionTags }}
-          PUBLISH_ACCOUNT_ID: ${{ steps.accounts.outputs.publishAccountId }}
           IMAGE_REPO: ${{ needs.build.outputs.imageRepo }}
           STAGING_PULL_ROLE_ARN: ${{ vars.STAGING_PULL_ROLE_ARN }}
           STAGING_PULL_ACCESS_KEY_ID: ${{ steps.pull.outputs.aws-access-key-id }}
@@ -550,7 +545,7 @@ jobs:
 
       # Tool setup runs before any AWS credentials exist.
       - name: Install crane
-        run: bash .github/scripts/publish-image.sh install-crane
+        run: bash .github/scripts/install-crane.sh
 
       # The same credentials setup as publish-version-tags.
       - name: Get AWS credentials
@@ -567,18 +562,14 @@ jobs:
       - name: Check no AWS keys reached the job environment
         run: bash .github/scripts/publish-image.sh no-env-credentials
 
-      # Runs before the first alias write. A practice run reads anonymously and doesn't use the keys.
+      # Runs before the first alias write. It reads anonymously in both modes, so it gets no keys.
       - name: Check no newer release is published
         id: fresh
         run: bash .github/scripts/publish-image.sh check-fresh
         env:
-          AWS_ACCESS_KEY_ID: ${{ steps.aws.outputs.aws-access-key-id }}
-          AWS_SECRET_ACCESS_KEY: ${{ steps.aws.outputs.aws-secret-access-key }}
-          AWS_SESSION_TOKEN: ${{ steps.aws.outputs.aws-session-token }}
           PUBLIC_REPO: ${{ vars.PUBLIC_REPO }}
           PRACTICE: ${{ inputs.practice }}
           VERSION: ${{ inputs.version }}
-          PUBLISH_ACCOUNT_ID: ${{ steps.accounts.outputs.publishAccountId }}
 
       - name: Point the alias tags at the tested image
         id: copy
@@ -591,7 +582,6 @@ jobs:
           PRACTICE: ${{ inputs.practice }}
           DIGEST: ${{ needs.build.outputs.digest }}
           ALIAS_TAGS: ${{ steps.tags.outputs.aliasTags }}
-          PUBLISH_ACCOUNT_ID: ${{ steps.accounts.outputs.publishAccountId }}
           PREVIOUS_RELEASE_DIGEST: ${{ steps.fresh.outputs.previousReleaseDigest }}
 
       # The alias step removes its registry login itself, on every exit. This is a backstop for a killed process.

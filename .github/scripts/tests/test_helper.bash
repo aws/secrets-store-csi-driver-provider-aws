@@ -109,6 +109,8 @@ Error: GET https://public.ecr.aws/v2/x/y/manifests/z: TOOMANYREQUESTS: Rate exce
 	read_error refusal-in-text "Error: GET https://public.ecr.aws/v2/x/y/manifests/z: unexpected status code 503 Service Unavailable: made-up body: unexpected status code 403 "
 	# Errors a retry can't fix (REGISTRY_CRANE_FINAL in registry-lib.sh).
 	read_error denied "Error: GET https://public.ecr.aws/v2/x/y/manifests/z: DENIED: made-up access denied"
+	# `crane ls` puts "reading tags for <repo>: " before the URL.
+	read_error ls-denied "Error: reading tags for public.ecr.aws/x/y: GET https://public.ecr.aws/v2/x/y/tags/list?n=1000: DENIED: made-up access denied"
 	read_error unauthorized "Error: GET https://public.ecr.aws/token/: UNAUTHORIZED: made-up authentication required"
 	read_error forbidden "Error: GET https://public.ecr.aws/v2/x/y/manifests/z: unexpected status code 403 Forbidden: made-up body"
 	read_error no-repo "Error: GET https://public.ecr.aws/v2/x/y/manifests/z: NAME_UNKNOWN: The repository with name 'y' does not exist"
