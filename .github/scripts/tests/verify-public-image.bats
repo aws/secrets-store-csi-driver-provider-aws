@@ -9,9 +9,11 @@ load test_helper
 SCRIPT="$SCRIPTS_DIR/verify-public-image.sh"
 PROD=public.ecr.aws/aws-secrets-manager/secrets-store-csi-driver-provider-aws
 OTHER_DIGEST=sha256:1111111111111111111111111111111111111111111111111111111111111111
-CREDENTIAL_VARS="AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_PROFILE AWS_WEB_IDENTITY_TOKEN_FILE
-AWS_ROLE_ARN AWS_SHARED_CREDENTIALS_FILE AWS_CONFIG_FILE AWS_CONTAINER_CREDENTIALS_RELATIVE_URI
-AWS_CONTAINER_CREDENTIALS_FULL_URI"
+PREVIOUS_DIGEST=sha256:2222222222222222222222222222222222222222222222222222222222222222
+ALIASES="latest-amd64 latest-arm64 latest-linux-amd64 latest-linux-arm64 3 latest"
+CREDENTIAL_VARS="AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_PROFILE AWS_DEFAULT_PROFILE
+AWS_WEB_IDENTITY_TOKEN_FILE AWS_ROLE_ARN AWS_SHARED_CREDENTIALS_FILE AWS_CONFIG_FILE AWS_CREDENTIAL_FILE BOTO_CONFIG
+AWS_CONTAINER_CREDENTIALS_RELATIVE_URI AWS_CONTAINER_CREDENTIALS_FULL_URI AWS_EC2_METADATA_SERVICE_ENDPOINT"
 
 setup() {
 	common_setup
@@ -80,6 +82,18 @@ good_routes() {
 	read_route "manifest:$IMAGE_ARM64" image-arm64
 	read_route "config:$IMAGE_AMD64" config-amd64
 	read_route "config:$IMAGE_ARM64" config-arm64
+}
+
+# The alias-tags inputs and routes: every alias shows the tested digest, and the digest list holds absent and one
+# earlier digest.
+alias_routes() {
+	local tag
+	export ALIAS_TAGS=$ALIASES PREVIOUS_DIGESTS="[null,\"$PREVIOUS_DIGEST\"]"
+	echo "$PREVIOUS_DIGEST" >"$BATS_TEST_TMPDIR/previous-digest"
+	read_reply previous-digest "$BATS_TEST_TMPDIR/previous-digest"
+	for tag in $ALIASES; do
+		read_route "digest:$tag" digest
+	done
 }
 
 @test "version-tags: reads each tag, image and config once, anonymously, and passes" {
@@ -220,4 +234,157 @@ config $PROD@$IMAGE_ARM64"
 	verify version-tags
 	expect_status 1
 	has_line "✘ could not read the config of image $IMAGE_AMD64 (see the error above)"
+}
+
+# --- alias-tags ----------------------------------------------------------------------------------------------------
+
+@test "alias-tags: reads each alias's digest once, anonymously, and passes" {
+	local tag expected=""
+	alias_routes
+	verify alias-tags
+	expect_status 0
+	for tag in $ALIASES; do
+		expected="$expected${expected:+$'\n'}digest $PROD:$tag"
+	done
+	expect_eq "$(cat "$FAKE_DIR/crane.calls")" "$expected"
+	expect_eq "$(sort -u "$FAKE_DIR/crane.docker-config" | sed 's|.*/||')" anonymous-docker-config
+	has_line "✔ no AWS credential variables are set"
+	has_line "✔ latest points at $DIGEST"
+	has_line "✔ every alias of $PROD points at $DIGEST: $ALIASES"
+}
+
+@test "alias-tags: a practice run reads the rehearsal aliases of the sandbox repo" {
+	local sandbox=public.ecr.aws/made-up/sandbox-repo tag
+	local rehearsal="rehearsal-7-latest-amd64 rehearsal-7-latest-arm64 rehearsal-7-latest-linux-amd64 rehearsal-7-latest-linux-arm64 rehearsal-7-3 rehearsal-7-latest"
+	alias_routes
+	for tag in $rehearsal; do
+		read_route "digest:$tag" digest
+	done
+	PRACTICE=true PUBLIC_REPO=$sandbox ALIAS_TAGS=$rehearsal verify alias-tags
+	expect_status 0
+	expect_eq "$(grep -c "^digest $sandbox:rehearsal-7-" "$FAKE_DIR/crane.calls")" 6
+	has_line "✔ every alias of $sandbox points at $DIGEST: $rehearsal"
+}
+
+@test "alias-tags: an alias not there yet, or on a digest from before this run, is read until it shows the tested digest" {
+	alias_routes
+	read_route digest:latest unknown,previous-digest,digest
+	verify alias-tags
+	expect_status 0
+	expect_eq "$(read_calls digest:latest)" 3
+	has_line "  latest shows nothing (not there yet); reading it again in 0 s"
+	has_line "  latest shows $PREVIOUS_DIGEST, a digest from before this run; reading it again in 0 s"
+	has_line "✔ latest points at $DIGEST"
+}
+
+@test "alias-tags: an alias that keeps a digest from before this run fails closed at the deadline" {
+	alias_routes
+	read_route digest:latest-arm64 previous-digest
+	export REGISTRY_RETRY_SCALE=1 REGISTRY_DEADLINE=10
+	verify alias-tags
+	expect_status 1
+	has_line "✘ ran out of time: latest-arm64 shows $PREVIOUS_DIGEST, a digest from before this run, not the tested $DIGEST"
+	expect_eq "$(read_calls digest:latest)" 0
+	lacks_text "✔ every alias"
+}
+
+@test "alias-tags: an alias on any other digest stops at once" {
+	alias_routes
+	read_route digest:3 other-digest
+	verify alias-tags
+	expect_status 1
+	has_line "✘ 3 points at $OTHER_DIGEST, not the tested $DIGEST: it is on another image; stopping"
+	expect_eq "$(read_calls digest:3)" 1
+	expect_eq "$(read_calls digest:latest)" 0
+}
+
+@test "alias-tags: a read the registry refuses stops at once" {
+	alias_routes
+	read_route digest:3 denied,digest
+	verify alias-tags
+	expect_status 1
+	has_line "✘ could not read 3 (see the error above)"
+	expect_eq "$(read_calls digest:3)" 1
+	expect_eq "$(read_calls digest:latest)" 0
+}
+
+@test "alias-tags: a digest list that is not JSON null or other sha256 digests fails before any read" {
+	local list
+	alias_routes
+	for list in 'not json' '{}' '"x"' '["sha256:abc"]' "[null,\"$DIGEST\"]" '[1]' '[[]]' \
+		"[\"$PREVIOUS_DIGEST\n\"]" "[null] [\"sha256:abc\"]"; do
+		PREVIOUS_DIGESTS=$list verify alias-tags
+		expect_status 1
+		has_line "✘ PREVIOUS_DIGESTS $(printf '%q' "$list") is not a JSON list of null and sha256:<64 hex> digests other than $DIGEST"
+	done
+	expect_eq "$(count_lines "$FAKE_DIR/crane.calls")" 0
+}
+
+@test "alias-tags: refuses to start if any AWS credential variable is set, before any read" {
+	local name
+	alias_routes
+	for name in $CREDENTIAL_VARS; do
+		export "$name=x"
+		verify alias-tags
+		unset "$name"
+		expect_status 1
+		has_line "✘ $name is set"
+		has_line "✘ this check must run with no way to get AWS credentials; remove the variables above from the job"
+	done
+	expect_eq "$(count_lines "$FAKE_DIR/crane.calls")" 0
+}
+
+@test "alias-tags: a practice run aimed at the production repo, or a real run aimed elsewhere, fails before any read" {
+	alias_routes
+	PRACTICE=true ALIAS_TAGS="rehearsal-7-latest-amd64 rehearsal-7-latest-arm64 rehearsal-7-latest-linux-amd64 rehearsal-7-latest-linux-arm64 rehearsal-7-3 rehearsal-7-latest" \
+		verify alias-tags
+	expect_status 1
+	has_line "✘ a practice run must not publish to the production repo $PROD"
+	PUBLIC_REPO=public.ecr.aws/made-up/sandbox-repo verify alias-tags
+	expect_status 1
+	has_line "✘ a real run must publish to $PROD, not public.ecr.aws/made-up/sandbox-repo"
+	expect_eq "$(count_lines "$FAKE_DIR/crane.calls")" 0
+}
+
+@test "alias-tags: alias tags that are not the six, latest last, fail before any read" {
+	local tags
+	alias_routes
+	for tags in "" "latest-amd64 latest-arm64 latest-linux-amd64 latest-linux-arm64 3" \
+		"latest-amd64 latest-arm64 latest-linux-amd64 latest-linux-arm64 latest 3" \
+		"latest-amd64 latest-arm64 latest-linux-amd64 latest-linux-arm64 x latest" \
+		"latest-amd64  latest-arm64 latest-linux-amd64 latest-linux-arm64 3 latest" \
+		"rehearsal-7-latest-amd64 rehearsal-7-latest-arm64 rehearsal-7-latest-linux-amd64 rehearsal-7-latest-linux-arm64 rehearsal-7-3 rehearsal-7-latest"; do
+		ALIAS_TAGS=$tags verify alias-tags
+		expect_status 1
+		if [[ -z "$tags" ]]; then
+			has_line "✘ ALIAS_TAGS is not set"
+		else
+			has_line "✘ ALIAS_TAGS $(printf '%q' "$tags") is not the six alias tags, latest last"
+		fi
+	done
+	# A practice run needs the rehearsal-<run id>- prefix on every alias.
+	PRACTICE=true PUBLIC_REPO=public.ecr.aws/made-up/sandbox-repo verify alias-tags
+	expect_status 1
+	has_line "✘ practice run, but the alias tags $(printf '%q' "$ALIASES") are not rehearsal-<run id>- tags"
+	PRACTICE=true PUBLIC_REPO=public.ecr.aws/made-up/sandbox-repo \
+		ALIAS_TAGS="rehearsal-7-latest-amd64 rehearsal-8-latest-arm64 rehearsal-7-latest-linux-amd64 rehearsal-7-latest-linux-arm64 rehearsal-7-3 rehearsal-7-latest" \
+		verify alias-tags
+	expect_status 1
+	has_line "✘ ALIAS_TAGS $(printf '%q' "rehearsal-7-latest-amd64 rehearsal-8-latest-arm64 rehearsal-7-latest-linux-amd64 rehearsal-7-latest-linux-arm64 rehearsal-7-3 rehearsal-7-latest") is not the six alias tags, latest last"
+	expect_eq "$(count_lines "$FAKE_DIR/crane.calls")" 0
+}
+
+@test "alias-tags: a DIGEST that is not sha256:<64 lowercase hex> fails before any read" {
+	local digest
+	alias_routes
+	for digest in "" sha256:abc "sha256:$(printf '%s' "${DIGEST#sha256:}" | tr a-f A-F)" "$DIGEST "; do
+		DIGEST=$digest verify alias-tags
+		expect_status 1
+		if [[ -z "$digest" ]]; then
+			has_line "✘ DIGEST is not set"
+		else
+			has_line "✘ DIGEST $(printf '%q' "$digest") is not sha256:<64 lowercase hex>"
+		fi
+	done
+	expect_eq "$(count_lines "$FAKE_DIR/crane.calls")" 0
 }
