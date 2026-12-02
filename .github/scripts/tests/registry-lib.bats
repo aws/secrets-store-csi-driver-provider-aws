@@ -219,6 +219,29 @@ read_digest() { lib crane_read "$BATS_TEST_TMPDIR/out" digest "$PROD:3.1.5"; }
 	has_line "  crane digest $PROD:3.1.5 failed (exit 1), retrying in 0 s"
 }
 
+@test "crane_read: with --absent-ok, a missing tag is answered at once with status 3, other failures as before" {
+	good_reply
+	read_route digest:3.1.5 unknown,good
+	lib crane_read --absent-ok "$BATS_TEST_TMPDIR/out" digest "$PROD:3.1.5"
+	has_line "rc=3"
+	expect_eq "$(read_calls digest:3.1.5)" 1
+	expect_eq "$(cat "$BATS_TEST_TMPDIR/out")" ""
+	lacks_text "MANIFEST_UNKNOWN"
+
+	# Anything else is still retried, or final.
+	read_route digest:3.1.5 throttled,good
+	: >"$FAKE_DIR/crane.keys"
+	lib crane_read --absent-ok "$BATS_TEST_TMPDIR/out" digest "$PROD:3.1.5"
+	has_line "rc=0"
+	expect_eq "$(read_calls digest:3.1.5)" 2
+	expect_eq "$(cat "$BATS_TEST_TMPDIR/out")" "$READ_DIGEST"
+	read_route digest:3.1.5 denied
+	: >"$FAKE_DIR/crane.keys"
+	lib crane_read --absent-ok "$BATS_TEST_TMPDIR/out" digest "$PROD:3.1.5"
+	has_line "rc=1"
+	expect_eq "$(read_calls digest:3.1.5)" 1
+}
+
 @test "crane_read: a lasting failure stops at the deadline and shows crane's last error" {
 	read_route digest:3.1.5 unknown
 	# Real pauses: the first (2 s, plus the 5 s floor) fits in the 10 s with time to spare, the second (4 s) doesn't.
@@ -234,7 +257,7 @@ read_digest() { lib crane_read "$BATS_TEST_TMPDIR/out" digest "$PROD:3.1.5"; }
 @test "crane_read: a refusal, a missing repo or a digest mismatch is not retried" {
 	local reply
 	good_reply
-	for reply in denied unauthorized forbidden no-repo other-manifest other-config; do
+	for reply in denied ls-denied unauthorized forbidden no-repo other-manifest other-config; do
 		read_route digest:3.1.5 "$reply,good"
 		: >"$FAKE_DIR/crane.keys"
 		read_digest

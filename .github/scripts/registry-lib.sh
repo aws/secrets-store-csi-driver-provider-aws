@@ -166,14 +166,17 @@ cmd_no_env_credentials() {
 REGISTRY_CRANE_MAX_TIME=60 # the longest one crane call may run, where `timeout` is installed (not on macOS)
 REGISTRY_TIME_FLOOR=5      # never start a crane call with less than this many seconds left
 REGISTRY_OUT_OF_TIME=75    # crane_read's exit status for "the deadline came first"
+REGISTRY_ABSENT=3          # crane_read --absent-ok's exit status for "the tag isn't there"
 REGISTRY_MAX_PAUSE=30      # retry pauses double from 2 s up to this
+# ECR Public's answer for a tag that isn't there (seen with crane v0.22.1, anonymous, 11-30).
+REGISTRY_CRANE_ABSENT='^Error: GET https://public\.ecr\.aws/[^ ]*: MANIFEST_UNKNOWN: '
 # crane errors that a retry can't fix: ECR Public refused the read (with an error code, or a bare 401 / 403), the
 # repo doesn't exist, or what came back doesn't match its digest. Matched only on lines that start with "Error: "
 # (crane prints its final error that way): the warnings before it, about steps crane retried itself (a failed HEAD
 # before a GET), start with a timestamp. A refusal counts only right after a public.ecr.aws URL, not in a reply's text
-# or from another host (a download ECR Public redirects). A size mismatch is left out: a download cut short gives
-# one, and a retry can fix that.
-REGISTRY_CRANE_FINAL='^Error: ((GET|HEAD) https://public\.ecr\.aws/[^ ]*: ((UNAUTHORIZED|DENIED|NAME_UNKNOWN): |unexpected status code 40[13] )|.*does not match requested digest|.*error verifying sha256 checksum)'
+# or from another host (a download ECR Public redirects). `crane ls` puts "reading tags for <repo>: " before the URL.
+# A size mismatch is left out: a download cut short gives one, and a retry can fix that.
+REGISTRY_CRANE_FINAL='^Error: ((reading tags for [^ ]+: )?(GET|HEAD) https://public\.ecr\.aws/[^ ]*: ((UNAUTHORIZED|DENIED|NAME_UNKNOWN): |unexpected status code 40[13] )|.*does not match requested digest|.*error verifying sha256 checksum)'
 REGISTRY_WHOLE_NUMBER_RE='^(0|[1-9][0-9]*)$'
 
 seconds_left() { echo $((${REGISTRY_DEADLINE:-0} - SECONDS)); }
@@ -211,15 +214,23 @@ registry_show_crane_error() {
 	sed 's/^/  /' "$REGISTRY_WORK_DIR/crane-err" >&2 || true
 }
 
-# crane_read <out file> <crane args>... : runs one crane read of a public repo (digest, manifest, config, ls)
-# anonymously, with the empty Docker config above whatever DOCKER_CONFIG the caller has; crane's output goes to
-# <out file>. crane also reads a login from DOCKER_AUTH_CONFIG (and a Podman one from REGISTRY_AUTH_FILE), so both
-# are unset for the call. Retries every failure, pausing 2, 4, 8, 16, 30, 30... s, until crane succeeds or the
+# crane_read [--absent-ok] <out file> <crane args>... : runs one crane read of a public repo (digest, manifest,
+# config, ls) anonymously, with the empty Docker config above whatever DOCKER_CONFIG the caller has; crane's output
+# goes to <out file>. crane also reads a login from DOCKER_AUTH_CONFIG (and a Podman one from REGISTRY_AUTH_FILE), so
+# both are unset for the call. Retries every failure, pausing 2, 4, 8, 16, 30, 30... s, until crane succeeds or the
 # deadline comes, but stops at once on an error in REGISTRY_CRANE_FINAL: a retry gets the same answer. crane exits 1
 # for every failure, so the kind of failure is read from its error text.
-# Returns 0 when crane succeeded, 1 for a REGISTRY_CRANE_FINAL error or a bad setting, and $REGISTRY_OUT_OF_TIME when
-# the deadline came first. Every failure prints crane's last error to stderr.
+# With --absent-ok, a tag that isn't there (REGISTRY_CRANE_ABSENT) is an answer, not a failure: crane_read returns
+# $REGISTRY_ABSENT at once and prints nothing. Without it, that error is retried like any other, so a caller waiting
+# for a new tag to show up keeps reading.
+# Returns 0 when crane succeeded, 1 for a REGISTRY_CRANE_FINAL error or a bad setting, $REGISTRY_ABSENT as above, and
+# $REGISTRY_OUT_OF_TIME when the deadline came first. Every failure prints crane's last error to stderr.
 crane_read() {
+	local absent_ok=false
+	if [[ "${1:-}" == --absent-ok ]]; then
+		absent_ok=true
+		shift
+	fi
 	local out=$1 err="${REGISTRY_WORK_DIR:?}/crane-err" config left max_time rc pause=2
 	local scale=${REGISTRY_RETRY_SCALE:-1}
 	shift
@@ -250,6 +261,9 @@ crane_read() {
 		fi
 		if ((rc == 124)); then
 			echo "crane did not finish within $max_time s" >>"$err"
+		fi
+		if [[ "$absent_ok" == true ]] && grep -qE "$REGISTRY_CRANE_ABSENT" "$err"; then
+			return "$REGISTRY_ABSENT"
 		fi
 		if grep -qE "$REGISTRY_CRANE_FINAL" "$err"; then
 			registry_show_crane_error
