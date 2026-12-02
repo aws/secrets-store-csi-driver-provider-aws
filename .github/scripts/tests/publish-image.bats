@@ -538,12 +538,12 @@ copy $STAGING_REPO@$DIGEST $PROD:3.1.5-linux-arm64"
 	expect_clean
 }
 
-@test "copy: a write that never becomes visible fails closed after 6 reads" {
+@test "copy: a tag that never reads back as the digest fails closed after 6 reads" {
 	good_routes
 	tag_route rehearsal-7 absent
 	publish copy-version-tags
 	expect_status 1
-	has_line "✘ write not visible after 6 attempts: rehearsal-7 still reads as absent, not $DIGEST"
+	has_line "✘ after 6 reads, rehearsal-7 still reads as absent, not $DIGEST"
 	expect_eq "$(describes_of rehearsal-7)" 7
 	expect_eq "$(crane_writes)" "copy rehearsal-7"
 	expect_clean
@@ -569,8 +569,8 @@ copy rehearsal-7-linux-amd64"
 # An index with amd64 and arm64 passes the label check, so only the last look can catch its extra entries.
 @test "copy: a published index with more than the two platforms fails after the writes" {
 	local index="$BATS_TEST_TMPDIR/index.json"
-	# The recorded index, with its 2 attestation entries.
-	tr -d '\n' <"$FIXTURES/index-public-3.1.4.json" >"$index"
+	# The recorded index, with its 2 attestation entries unmarked, so they count as 2 more platforms.
+	jq -c 'del(.manifests[].annotations)' "$FIXTURES/index-public-3.1.4.json" | tr -d '\n' >"$index"
 	export DIGEST="sha256:$(digest_of "$index")"
 	good_routes
 	cp "$index" "$FAKE_DIR/crane/manifest.out"

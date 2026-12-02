@@ -199,7 +199,7 @@ read_back() {
 			fail "after the write, $tag points at $value, not $expected; stopping"
 		fi
 		if ((attempt >= READ_BACK_ATTEMPTS)); then
-			fail "write not visible after $attempt attempts: $tag still reads as ${tag_digest:-absent}, not $expected"
+			fail "after $attempt reads, $tag still reads as ${tag_digest:-absent}, not $expected"
 		fi
 		sleep $((READ_BACK_PAUSE * ${REGISTRY_RETRY_SCALE:-1}))
 		attempt=$((attempt + 1))
