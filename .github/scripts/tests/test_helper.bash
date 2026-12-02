@@ -7,6 +7,11 @@ SCRIPTS_DIR="$(cd "$BATS_TEST_DIRNAME/.." && pwd)"
 REAL_REPO="$(cd "$SCRIPTS_DIR/../.." && pwd)"
 FIXTURES="$BATS_TEST_DIRNAME/fixtures"
 CHART_DIR=charts/secrets-store-csi-driver-provider-aws
+# Every name no-env-credentials refuses (registry-lib.sh). Tests unset them all, so the runner's own AWS settings
+# never leak into a test.
+CREDENTIAL_VARS="AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_PROFILE AWS_DEFAULT_PROFILE
+	AWS_CONFIG_FILE AWS_SHARED_CREDENTIALS_FILE AWS_CREDENTIAL_FILE BOTO_CONFIG AWS_WEB_IDENTITY_TOKEN_FILE
+	AWS_CONTAINER_CREDENTIALS_RELATIVE_URI AWS_CONTAINER_CREDENTIALS_FULL_URI AWS_EC2_METADATA_SERVICE_ENDPOINT"
 
 # --- fakes and environment ---------------------------------------------------------------------------------------
 
