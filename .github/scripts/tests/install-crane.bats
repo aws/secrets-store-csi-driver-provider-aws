@@ -28,9 +28,6 @@ install_crane() {
 	run bash "$SCRIPT"
 }
 
-# route <url> <fixture>[,<fixture>...]
-route() { echo "$1 $2" >>"$FAKE_DIR/routes"; }
-
 digest_of() {
 	if command -v sha256sum >/dev/null 2>&1; then
 		sha256sum "$1" | awk '{ print $1 }'

@@ -139,6 +139,9 @@ read_error() {
 # Number of fake crane calls with one key.
 read_calls() { grep -cxF -- "$1" "$FAKE_DIR/crane.keys" || true; }
 
+# route <url> <fixture>[,<fixture>...] : what the fake curl hands back for a download (see fake-bin/curl).
+route() { echo "$1 $2" >>"$FAKE_DIR/routes"; }
+
 count_lines() { wc -l <"$1" | tr -d ' '; }
 
 # --- assertions --------------------------------------------------------------------------------------------------
