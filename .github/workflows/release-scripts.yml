@@ -14,6 +14,7 @@ on:
       - 'Dockerfile'
       - 'server/server.go'
       - 'charts/secrets-store-csi-driver-provider-aws/**'
+      - 'deployment/aws-provider-installer.yaml'
       - 'tests/integration.bats.template'
       - 'tests/helpers.bash'
   push:
