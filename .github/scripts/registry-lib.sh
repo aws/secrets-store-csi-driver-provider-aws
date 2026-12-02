@@ -11,9 +11,13 @@
 #   require_digest          DIGEST is sha256:<64 lowercase hex>
 #   error_is, show_error    the last AWS call's error, read from the caller's $work_dir/err
 #   cmd_no_env_credentials  fails if AWS credentials, or a pointer to them, are in the job environment
+#   crane_read              one anonymous crane read of a public repo, retried until it works or the deadline
 #
 # The caller provides ok and fail, which print a ✔ or ✘ line. Every check calls them and returns 1 after a fail, so
-# a fail that exits and a fail that only counts a problem both work.
+# a fail that exits and a fail that only counts a problem both work. Callers of crane_read also provide:
+#   REGISTRY_WORK_DIR    a private temp directory that the caller removes
+#   REGISTRY_DEADLINE    no crane call starts after this many seconds of the script's run time
+# Test-only setting: REGISTRY_RETRY_SCALE (multiplies every retry pause, default 1).
 #
 # Bash 3.2 compatible. Bash turns off `set -e` inside functions called from `if`, `||` or `&&`, so every command's
 # exit status is tested by hand.
@@ -155,4 +159,115 @@ cmd_no_env_credentials() {
 		return 1
 	fi
 	ok "no AWS credentials in the job environment"
+}
+
+# --- anonymous crane reads ---------------------------------------------------------------------------------------
+
+REGISTRY_CRANE_MAX_TIME=60 # the longest one crane call may run, where `timeout` is installed (not on macOS)
+REGISTRY_TIME_FLOOR=5      # never start a crane call with less than this many seconds left
+REGISTRY_OUT_OF_TIME=75    # crane_read's exit status for "the deadline came first"
+REGISTRY_MAX_PAUSE=30      # retry pauses double from 2 s up to this
+# crane errors that a retry can't fix: ECR Public refused the read (with an error code, or a bare 401 / 403), the
+# repo doesn't exist, or what came back doesn't match its digest. Matched only on lines that start with "Error: "
+# (crane prints its final error that way): the warnings before it, about steps crane retried itself (a failed HEAD
+# before a GET), start with a timestamp. A refusal counts only right after a public.ecr.aws URL, not in a reply's text
+# or from another host (a download ECR Public redirects). A size mismatch is left out: a download cut short gives
+# one, and a retry can fix that.
+REGISTRY_CRANE_FINAL='^Error: ((GET|HEAD) https://public\.ecr\.aws/[^ ]*: ((UNAUTHORIZED|DENIED|NAME_UNKNOWN): |unexpected status code 40[13] )|.*does not match requested digest|.*error verifying sha256 checksum)'
+REGISTRY_WHOLE_NUMBER_RE='^(0|[1-9][0-9]*)$'
+
+seconds_left() { echo $((${REGISTRY_DEADLINE:-0} - SECONDS)); }
+
+# Checks the numeric settings. Returns 1 with a message on stderr if one is not a whole number (no leading zeros:
+# bash would read 0600 as octal).
+registry_check_settings() {
+	if [[ ! "${REGISTRY_RETRY_SCALE:-1}" =~ $REGISTRY_WHOLE_NUMBER_RE ]]; then
+		echo "  REGISTRY_RETRY_SCALE must be a whole number" >&2
+		return 1
+	fi
+	if [[ ! "${REGISTRY_DEADLINE:-}" =~ $REGISTRY_WHOLE_NUMBER_RE ]]; then
+		echo "  REGISTRY_DEADLINE must be a whole number of seconds" >&2
+		return 1
+	fi
+}
+
+# Prints the path of $REGISTRY_WORK_DIR/anonymous-docker-config, a Docker config with no logins, making it first if
+# needed. crane reads its logins from DOCKER_CONFIG, and the empty config.json matters: with none there, crane falls
+# back to a Podman login file (REGISTRY_AUTH_FILE or $XDG_RUNTIME_DIR/containers/auth.json; seen with crane
+# v0.22.1).
+registry_anonymous_config() {
+	local dir="${REGISTRY_WORK_DIR:?}/anonymous-docker-config"
+	if [[ ! -f "$dir/config.json" ]]; then
+		if ! mkdir -p "$dir" || ! echo '{}' >"$dir/config.json"; then
+			echo "  could not make an empty Docker config in $REGISTRY_WORK_DIR" >&2
+			return 1
+		fi
+	fi
+	echo "$dir"
+}
+
+# Prints crane's last error output to stderr, indented.
+registry_show_crane_error() {
+	sed 's/^/  /' "$REGISTRY_WORK_DIR/crane-err" >&2 || true
+}
+
+# crane_read <out file> <crane args>... : runs one crane read of a public repo (digest, manifest, config, ls)
+# anonymously, with the empty Docker config above whatever DOCKER_CONFIG the caller has; crane's output goes to
+# <out file>. crane also reads a login from DOCKER_AUTH_CONFIG (and a Podman one from REGISTRY_AUTH_FILE), so both
+# are unset for the call. Retries every failure, pausing 2, 4, 8, 16, 30, 30... s, until crane succeeds or the
+# deadline comes, but stops at once on an error in REGISTRY_CRANE_FINAL: a retry gets the same answer. crane exits 1
+# for every failure, so the kind of failure is read from its error text.
+# Returns 0 when crane succeeded, 1 for a REGISTRY_CRANE_FINAL error or a bad setting, and $REGISTRY_OUT_OF_TIME when
+# the deadline came first. Every failure prints crane's last error to stderr.
+crane_read() {
+	local out=$1 err="${REGISTRY_WORK_DIR:?}/crane-err" config left max_time rc pause=2
+	local scale=${REGISTRY_RETRY_SCALE:-1}
+	shift
+	if ! registry_check_settings || ! config=$(registry_anonymous_config); then
+		return 1
+	fi
+	rm -f "$err"
+	while :; do
+		left=$(seconds_left)
+		if ((left < REGISTRY_TIME_FLOOR)); then
+			echo "  no time left to run crane $*" >&2
+			return "$REGISTRY_OUT_OF_TIME"
+		fi
+		max_time=$REGISTRY_CRANE_MAX_TIME
+		if ((left < max_time)); then
+			max_time=$left
+		fi
+		rc=0
+		if command -v timeout >/dev/null 2>&1; then
+			env -u DOCKER_AUTH_CONFIG -u REGISTRY_AUTH_FILE DOCKER_CONFIG="$config" \
+				timeout "$max_time" crane "$@" >"$out" 2>"$err" || rc=$?
+		else
+			env -u DOCKER_AUTH_CONFIG -u REGISTRY_AUTH_FILE DOCKER_CONFIG="$config" \
+				crane "$@" >"$out" 2>"$err" || rc=$?
+		fi
+		if ((rc == 0)); then
+			return 0
+		fi
+		if ((rc == 124)); then
+			echo "crane did not finish within $max_time s" >>"$err"
+		fi
+		if grep -qE "$REGISTRY_CRANE_FINAL" "$err"; then
+			registry_show_crane_error
+			echo "  crane $* failed in a way a retry won't fix; not retrying" >&2
+			return 1
+		fi
+		left=$(seconds_left)
+		if ((left < pause * scale + REGISTRY_TIME_FLOOR)); then
+			registry_show_crane_error
+			echo "  crane $* failed (exit $rc); no time left to retry" >&2
+			return "$REGISTRY_OUT_OF_TIME"
+		fi
+		registry_show_crane_error
+		echo "  crane $* failed (exit $rc), retrying in $((pause * scale)) s" >&2
+		sleep $((pause * scale))
+		pause=$((pause * 2))
+		if ((pause > REGISTRY_MAX_PAUSE)); then
+			pause=$REGISTRY_MAX_PAUSE
+		fi
+	done
 }

@@ -15,12 +15,20 @@
 #   crane copy <staging repo>@<digest> public.ecr.aws/<a>/<b>:<tag>
 #   crane manifest public.ecr.aws/<a>/<b>@<digest>
 # with <registry> public.ecr.aws or <account>.dkr.ecr.<region>.amazonaws.com, and <staging repo> <registry>/ascp.
-# Every call must run with DOCKER_CONFIG set to a directory under $RUNNER_TEMP named dc.*: crane reads its logins
+# These calls must run with DOCKER_CONFIG set to a directory under $RUNNER_TEMP named dc.*: crane reads its logins
 # from there, and an unset one would mean ~/.docker.
+#
+# And the anonymous reads of a public repo that crane_read (registry-lib.sh) makes:
+#   crane digest public.ecr.aws/<a>/<b>:<tag>
+#   crane manifest public.ecr.aws/<a>/<b>:<tag>   or   crane manifest public.ecr.aws/<a>/<b>@<digest>
+#   crane config public.ecr.aws/<a>/<b>@<digest>
+# These must run with DOCKER_CONFIG set to a directory named anonymous-docker-config that holds only a config.json
+# of {} (no logins). A `crane manifest <public>@<digest>` with a dc.* DOCKER_CONFIG is publish-image.sh's call.
 #
 # $FAKE_DIR/crane.routes has one line per request: "<key> <reply>[,<reply>...]". The Nth call with a key gets the
 # Nth reply (the last one repeats). Keys: login:<registry> (optional; no route means success),
-# config:linux/<arch>, copy:<tag>, manifest. A reply is $FAKE_DIR/crane/<reply>.out (stdout, byte for
+# config:linux/<arch>, copy:<tag>, manifest (publish-image.sh's calls); digest:<tag>, manifest:<tag or digest>,
+# config:<digest> (the anonymous reads). A reply is $FAKE_DIR/crane/<reply>.out (stdout, byte for
 # byte), plus <reply>.err and <reply>.exit for a failure. The reply "signal:TERM" sends SIGTERM to the calling
 # script and exits 143, as if the job had been cancelled during that call. Messages are made up, not recorded.
 #
@@ -54,15 +62,32 @@ readonly STAGING_RE='^[0-9]{12}\.dkr\.ecr\.[a-z]{2}(-[a-z]+)+-[0-9]\.amazonaws\.
 readonly PUBLIC_TAG_RE='^public\.ecr\.aws/[a-z0-9._-]+/[a-z0-9._-]+:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$'
 readonly PUBLIC_DIGEST_RE='^public\.ecr\.aws/[a-z0-9._-]+/[a-z0-9._-]+@sha256:[0-9a-f]{64}$'
 
-runner_temp=${RUNNER_TEMP:-}
-[[ -n "$runner_temp" ]] || violation "RUNNER_TEMP is not set"
 [[ -n "${DOCKER_CONFIG:-}" ]] || violation "DOCKER_CONFIG is not set: $*"
-[[ "$DOCKER_CONFIG" == "$runner_temp"/dc.* && "$DOCKER_CONFIG" != */../* && -d "$DOCKER_CONFIG" ]] ||
-	violation "DOCKER_CONFIG $DOCKER_CONFIG is not a dc.* directory under RUNNER_TEMP: $*"
+anonymous=false
+if [[ "${DOCKER_CONFIG##*/}" == anonymous-docker-config ]]; then
+	[[ -d "$DOCKER_CONFIG" && "$(ls -A "$DOCKER_CONFIG")" == config.json &&
+		"$(cat "$DOCKER_CONFIG/config.json")" == "{}" ]] ||
+		violation "DOCKER_CONFIG $DOCKER_CONFIG holds more than a config.json of {}: $*"
+	# Real crane also reads a login from these two.
+	[[ -z "${DOCKER_AUTH_CONFIG+set}" && -z "${REGISTRY_AUTH_FILE+set}" ]] ||
+		violation "an anonymous read ran with DOCKER_AUTH_CONFIG or REGISTRY_AUTH_FILE set: $*"
+	anonymous=true
+else
+	runner_temp=${RUNNER_TEMP:-}
+	[[ -n "$runner_temp" ]] || violation "RUNNER_TEMP is not set"
+	[[ "$DOCKER_CONFIG" == "$runner_temp"/dc.* && "$DOCKER_CONFIG" != */../* && -d "$DOCKER_CONFIG" ]] ||
+		violation "DOCKER_CONFIG $DOCKER_CONFIG is not a dc.* directory under RUNNER_TEMP: $*"
+fi
+
+# Fails unless this call ran with the anonymous DOCKER_CONFIG ("true") or a logged-in one ("false").
+need_anonymous() {
+	[[ "$anonymous" == "$1" ]] || violation "anonymous=$anonymous DOCKER_CONFIG $DOCKER_CONFIG for: $*"
+}
 
 key=""
 case "${1:-} ${2:-}" in
 "auth login")
+	need_anonymous false "$@"
 	[[ $# -eq 6 && "$3" =~ $REGISTRY_RE && "$4" == -u && "$5" == AWS && "$6" == --password-stdin ]] ||
 		violation "unexpected auth login arguments: $*"
 	# Read the whole password before logging, so the log order never depends on the pipe.
@@ -71,17 +96,37 @@ case "${1:-} ${2:-}" in
 	key="login:$3"
 	;;
 "config --platform")
+	need_anonymous false "$@"
 	[[ $# -eq 4 && ("$3" == linux/amd64 || "$3" == linux/arm64) && "$4" =~ $STAGING_RE ]] ||
 		violation "unexpected config arguments: $*"
 	key="config:$3"
 	;;
 copy\ *)
+	need_anonymous false "$@"
 	[[ $# -eq 3 && "$2" =~ $STAGING_RE && "$3" =~ $PUBLIC_TAG_RE ]] || violation "unexpected copy arguments: $*"
 	key="copy:${3##*:}"
 	;;
+digest\ *)
+	need_anonymous true "$@"
+	[[ $# -eq 2 && "$2" =~ $PUBLIC_TAG_RE ]] || violation "unexpected digest arguments: $*"
+	key="digest:${2##*:}"
+	;;
+config\ *)
+	need_anonymous true "$@"
+	[[ $# -eq 2 && "$2" =~ $PUBLIC_DIGEST_RE ]] || violation "unexpected config arguments: $*"
+	key="config:${2##*@}"
+	;;
 manifest\ *)
-	[[ $# -eq 2 && "$2" =~ $PUBLIC_DIGEST_RE ]] || violation "unexpected manifest arguments: $*"
-	key=manifest
+	[[ $# -eq 2 ]] || violation "unexpected manifest arguments: $*"
+	if [[ "$anonymous" == true && "$2" =~ $PUBLIC_DIGEST_RE ]]; then
+		key="manifest:${2##*@}"
+	elif [[ "$anonymous" == true && "$2" =~ $PUBLIC_TAG_RE ]]; then
+		key="manifest:${2##*:}"
+	elif [[ "$anonymous" == false && "$2" =~ $PUBLIC_DIGEST_RE ]]; then
+		key=manifest
+	else
+		violation "unexpected manifest arguments: $*"
+	fi
 	;;
 *) violation "unexpected call: $*" ;;
 esac
