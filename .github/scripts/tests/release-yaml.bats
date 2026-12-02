@@ -382,10 +382,13 @@ check_no_credential_path() {
 	return "$bad"
 }
 
-@test "verify-image: has no way to get AWS credentials" {
-	run check_no_credential_path "$RELEASE" verify-image
-	expect_status 0
-	expect_eq "$output" ""
+@test "verify-image and verify-alias-tags: have no way to get AWS credentials" {
+	local job
+	for job in verify-image verify-alias-tags; do
+		run check_no_credential_path "$RELEASE" "$job"
+		expect_status 0
+		expect_eq "$output" ""
+	done
 }
 
 # credential_case <expected line> [<top-level lines>] : writes stdin (a job body, indented 4) as job "j" of a small
@@ -562,4 +565,32 @@ Check no newer release is published, Point the alias tags at the tested image, R
 	expect_eq "$(publish_key_reads $job)" 3
 	expect_eq "$(yq_step $job "$cleanup" '.if')" 'always()'
 	expect_eq "$(yq_step $job "$cleanup" '.run')" 'rm -rf "${RUNNER_TEMP:?}"/dc.*'
+}
+
+# --- verify-alias-tags -----------------------------------------------------------------------------------------------
+
+@test "verify-alias-tags: needs the alias job, reads only, and checks build's digest against its digest list" {
+	local job=verify-alias-tags check="Check the alias tags anonymously"
+	expect_eq "$(yq_job $job '.needs | join(" ")')" "build publish-version-tags publish-alias-tags"
+	# yq drops comments, so the guard comment is matched in the job's text.
+	expect_eq "$(count_matching "$(job_block "$RELEASE" $job)" "^    # Keep this guard in any future \`if:\`\\.$")" 1
+	expect_eq "$(yq_job $job '.if')" "github.repository == 'aws/secrets-store-csi-driver-provider-aws'"
+	expect_eq "$(yq_job $job '.permissions | to_entries | map(.key + ": " + .value) | join(", ")')" "contents: read"
+	expect_eq "$(yq_job $job '.["runs-on"]')" ubuntu-24.04
+	expect_eq "$(yq_job $job '.["timeout-minutes"]')" 20
+	expect_eq "$(yq_job $job '[.steps[].name] | join(", ")')" \
+		"Harden Runner, Checkout, Work out the public tags, Install crane, Check the alias tags anonymously"
+	expect_eq "$(yq_step $job Checkout '.with["persist-credentials"]')" false
+	expect_eq "$(yq_step $job "Install crane" 'keys | join(" ")')" "name run"
+	expect_eq "$(yq_step $job "Install crane" '.run')" "bash .github/scripts/install-crane.sh"
+	expect_eq "$(yq_step $job "$check" '.run')" "bash .github/scripts/verify-public-image.sh alias-tags"
+	# Exactly these inputs, and the metadata guard as the string 'true'.
+	expect_eq "$(yq_step $job "$check" '.env | keys | join(" ")')" \
+		"AWS_EC2_METADATA_DISABLED PUBLIC_REPO PRACTICE DIGEST ALIAS_TAGS PREVIOUS_DIGESTS"
+	expect_eq "$(yq_step $job "$check" '.env.AWS_EC2_METADATA_DISABLED | tag + " " + .')" '!!str true'
+	expect_eq "$(yq_step $job "$check" '.env.PUBLIC_REPO')" '${{ needs.publish-version-tags.outputs.publicRepo }}'
+	expect_eq "$(yq_step $job "$check" '.env.PRACTICE')" '${{ inputs.practice }}'
+	expect_eq "$(yq_step $job "$check" '.env.DIGEST')" '${{ needs.build.outputs.digest }}'
+	expect_eq "$(yq_step $job "$check" '.env.ALIAS_TAGS')" '${{ steps.tags.outputs.aliasTags }}'
+	expect_eq "$(yq_step $job "$check" '.env.PREVIOUS_DIGESTS')" '${{ needs.publish-alias-tags.outputs.previousDigests }}'
 }
