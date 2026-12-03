@@ -10,7 +10,6 @@ ACCOUNT=123456789012
 REGISTRY=$ACCOUNT.dkr.ecr.us-west-2.amazonaws.com
 REPO=$REGISTRY/ascp
 OCI_INDEX=application/vnd.oci.image.index.v1+json
-OTHER_DIGEST=sha256:1111111111111111111111111111111111111111111111111111111111111111
 TIMEOUTS="--output json --cli-read-timeout 30 --cli-connect-timeout 10"
 ECR_ARGS="--registry-id $ACCOUNT --repository-name ascp --region us-west-2"
 
@@ -19,7 +18,6 @@ setup() {
 	mkdir -p "$FAKE_DIR/aws"
 	: >"$FAKE_DIR/aws.routes"
 	: >"$FAKE_DIR/aws.calls"
-	: >"$FAKE_DIR/aws.keys"
 	: >"$FAKE_DIR/docker.calls"
 	: >"$FAKE_DIR/go.calls"
 	CREDENTIAL_VARS="AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_PROFILE AWS_DEFAULT_PROFILE
@@ -35,7 +33,7 @@ setup() {
 	export DIGEST="sha256:$(digest_of "$GOOD_INDEX")"
 
 	export IMAGE_REPO=$REPO AWS_REGION=us-west-2 AWS_RETRY_MODE=standard AWS_MAX_ATTEMPTS=5
-	export PRACTICE=true STAGE_TAG=rehearsal-7 TESTING_TAG=rehearsal-7-testing VERSION=3.1.4
+	export PRACTICE=true TESTING_TAG=rehearsal-7-testing VERSION=3.1.4
 	export ROOTFS="$BATS_TEST_TMPDIR/rootfs" GITHUB_OUTPUT="$BATS_TEST_TMPDIR/github_output"
 	: >"$GITHUB_OUTPUT"
 }
@@ -58,7 +56,7 @@ digest_of() {
 
 # --- fake aws replies --------------------------------------------------------------------------------------------
 
-# aws_route <key> <reply>[,<reply>...] : replaces any earlier route for the key.
+# aws_route <key> <reply> : replaces any earlier route for the key.
 aws_route() {
 	awk -v key="$1" '$1 != key' "$FAKE_DIR/aws.routes" >"$FAKE_DIR/aws.routes.new"
 	echo "$1 $2" >>"$FAKE_DIR/aws.routes.new"
@@ -93,11 +91,6 @@ manifest_reply() {
 			imageManifestMediaType: $t}], failures: []}')"
 }
 
-not_found() {
-	aws_error "$1" ImageNotFoundException DescribeImages \
-		"The image with imageId {imageDigest:'null', imageTag:'$STAGE_TAG'} does not exist within the repository with name 'ascp' in the registry with id '$ACCOUNT'"
-}
-
 # Routes for a pushed build that passes every check-build check.
 good_build_routes() {
 	manifest_reply index "$GOOD_INDEX"
@@ -122,21 +115,6 @@ go_output() {
 	sed -E "$2" "$FIXTURES/go-version-m-$1.txt" >"$FAKE_DIR/go-$1.out"
 }
 
-# Routes for a fresh stage: no other-mode tags, the tag is free, put-image works, and the tag then points at DIGEST.
-fresh_stage_routes() {
-	describe_reply digest-tags "$DIGEST" "$STAGE_TAG-testing"
-	aws_route "describe-images:imageDigest=$DIGEST" digest-tags
-	not_found tag-missing
-	describe_reply tag-staged "$DIGEST" "$STAGE_TAG-testing" "$STAGE_TAG"
-	aws_route "describe-images:imageTag=$STAGE_TAG" tag-missing,tag-staged
-	manifest_reply index "$GOOD_INDEX"
-	aws_route "batch-get-image:imageDigest=$DIGEST" index
-	aws_reply put-ok '{"image": {}}'
-	aws_route "put-image:$STAGE_TAG" put-ok
-}
-
-calls_for() { grep -c "^$1 " "$FAKE_DIR/aws.calls" || true; }
-
 # --- no-env-credentials ------------------------------------------------------------------------------------------
 
 @test "no-env-credentials: passes with no AWS credentials in the environment" {
@@ -158,72 +136,6 @@ calls_for() { grep -c "^$1 " "$FAKE_DIR/aws.calls" || true; }
 		has_line "✘ $name is set in the job environment"
 		unset "$name"
 	done
-}
-
-# --- check-free --------------------------------------------------------------------------------------------------
-
-@test "check-free: a tag that isn't there is free" {
-	not_found missing
-	aws_route "describe-images:imageTag=rehearsal-7" missing
-	staging check-free
-	expect_status 0
-	has_line "✔ rehearsal-7 is free"
-	expect_eq "$(cat "$FAKE_DIR/aws.calls")" \
-		"describe-images $ECR_ARGS --image-ids imageTag=rehearsal-7 $TIMEOUTS | retry=standard,5"
-}
-
-@test "check-free: a staged tag fails" {
-	export PRACTICE=false STAGE_TAG=3.1.5 TESTING_TAG=3.1.5-testing
-	describe_reply found "$DIGEST" 3.1.5 3.1.5-testing
-	aws_route "describe-images:imageTag=3.1.5" found
-	staging check-free
-	expect_status 1
-	has_line "✘ 3.1.5 is already staged (at $DIGEST); tags there can't be moved, so re-run the failed jobs of the run that staged it, or release a new version"
-}
-
-@test "check-free: a staged rehearsal tag fails" {
-	describe_reply found "$DIGEST" rehearsal-7 rehearsal-7-testing
-	aws_route "describe-images:imageTag=rehearsal-7" found
-	staging check-free
-	expect_status 1
-	has_line "✘ rehearsal-7 is already staged (at $DIGEST); tags there can't be moved, so start a new run"
-}
-
-@test "check-free: PRACTICE other than true/false fails" {
-	export PRACTICE=yes STAGE_TAG=latest
-	staging check-free
-	expect_status 1
-	has_line "✘ PRACTICE must be true or false, not yes"
-	expect_eq "$(count_lines "$FAKE_DIR/aws.calls")" 0
-}
-
-@test "check-free: any other error fails, never 'free'" {
-	aws_error denied AccessDeniedException DescribeImages "User is not authorized to perform: ecr:DescribeImages"
-	aws_route "describe-images:imageTag=rehearsal-7" denied
-	staging check-free
-	expect_status 1
-	has_line "✘ could not check rehearsal-7 (exit 254)"
-	lacks_text "is free"
-}
-
-@test "check-free: an unexpected reply fails, never 'free'" {
-	local reply
-	for reply in '{"imageDetails":[]}' '{"imageDetails":[{"imageDigest":"sha256:bad"}]}' '{}' 'not json'; do
-		aws_reply odd "$reply"
-		aws_route "describe-images:imageTag=rehearsal-7" odd
-		staging check-free
-		expect_status 1
-		has_line "✘ could not check rehearsal-7 (unexpected reply)"
-	done
-}
-
-@test "check-free: a CLI failure that isn't a service error fails" {
-	printf '\nConnect timeout on endpoint URL: "https://api.ecr.us-west-2.amazonaws.com/"\n' >"$FAKE_DIR/aws/timeout.err"
-	echo 255 >"$FAKE_DIR/aws/timeout.exit"
-	aws_route "describe-images:imageTag=rehearsal-7" timeout
-	staging check-free
-	expect_status 1
-	has_line "✘ could not check rehearsal-7 (exit 255)"
 }
 
 # --- login / logout ----------------------------------------------------------------------------------------------
@@ -315,6 +227,16 @@ describe-images $ECR_ARGS --image-ids imageDigest=$DIGEST $TIMEOUTS | retry=stan
 	staging check-build
 	expect_status 1
 	has_line "✘ $DIGEST is not an image index (media type application/vnd.oci.image.manifest.v1+json)"
+}
+
+@test "check-build: a failed AWS call fails and writes no digest" {
+	good_build_routes
+	aws_error denied AccessDeniedException DescribeImages "User is not authorized to perform: ecr:DescribeImages"
+	aws_route "describe-images:imageDigest=$DIGEST" denied
+	staging check-build
+	expect_status 1
+	has_line "✘ could not read the tags of $DIGEST (exit 254)"
+	expect_eq "$(cat "$GITHUB_OUTPUT")" ""
 }
 
 @test "check-build: a version that only starts with VERSION fails (3.1.50 for 3.1.5)" {
@@ -455,88 +377,19 @@ describe-images $ECR_ARGS --image-ids imageDigest=$DIGEST $TIMEOUTS | retry=stan
 }
 
 @test "separation: a digest that lost this run's testing tag fails on that, with no delete command" {
-	local command
-	for command in check-build stage; do
-		setup
-		good_build_routes
-		describe_reply digest-tags "$DIGEST" 3.1.4
-		staging "$command"
-		expect_status 1
-		has_line "✘ $DIGEST doesn't carry the tag rehearsal-7-testing (tags: 3.1.4 )"
-		lacks_text "batch-delete-image"
-	done
-}
-
-@test "separation: stage with an other-mode tag fails before put-image" {
-	fresh_stage_routes
-	describe_reply digest-tags "$DIGEST" rehearsal-7-testing 3.1.4
-	staging stage
+	good_build_routes
+	describe_reply digest-tags "$DIGEST" 3.1.4
+	staging check-build
 	expect_status 1
-	has_line "✘ practice run, but $DIGEST already has the release tag 3.1.4"
-	expect_eq "$(calls_for put-image)" 0
-}
-
-# --- stage -------------------------------------------------------------------------------------------------------
-
-@test "stage: a fresh tag is added with put-image, with the exact arguments and bytes" {
-	fresh_stage_routes
-	staging stage
-	expect_status 0
-	has_line "✔ staged $REPO:rehearsal-7@$DIGEST"
-	expect_eq "$(grep '^put-image ' "$FAKE_DIR/aws.calls")" \
-		"put-image $ECR_ARGS --image-tag rehearsal-7 --image-digest $DIGEST --image-manifest file://MANIFEST --image-manifest-media-type $OCI_INDEX $TIMEOUTS | retry=standard,5"
-	expect_eq "$(digest_of "$FAKE_DIR/put-image.manifest")" "${DIGEST#sha256:}"
-}
-
-@test "stage: already staged on the same digest passes without put-image" {
-	describe_reply digest-tags "$DIGEST" rehearsal-7-testing rehearsal-7
-	aws_route "describe-images:imageDigest=$DIGEST" digest-tags
-	aws_route "describe-images:imageTag=rehearsal-7" digest-tags
-	staging stage
-	expect_status 0
-	has_line "✔ $REPO:rehearsal-7 is already staged at $DIGEST"
-	expect_eq "$(calls_for put-image)" 0
-}
-
-@test "stage: a digest that no longer carries this run's testing tag fails without put-image" {
-	# e.g. a later build of the same version moved 3.1.5-testing to its own digest
-	export PRACTICE=false STAGE_TAG=3.1.5 TESTING_TAG=3.1.5-testing
-	fresh_stage_routes
-	describe_reply digest-tags "$DIGEST"
-	staging stage
-	expect_status 1
-	has_line "✘ $DIGEST doesn't carry the tag 3.1.5-testing (tags: )"
-	expect_eq "$(calls_for put-image)" 0
-}
-
-@test "stage: 'already exists' errors pass only if the tag points at our digest" {
-	local error
-	for error in ImageTagAlreadyExistsException ImageAlreadyExistsException; do
-		setup
-		fresh_stage_routes
-		aws_error exists "$error" PutImage "made-up message"
-		aws_route "put-image:rehearsal-7" exists
-		staging stage
-		expect_status 0
-		has_line "✔ staged $REPO:rehearsal-7@$DIGEST"
-
-		setup
-		fresh_stage_routes
-		aws_error exists "$error" PutImage "made-up message"
-		aws_route "put-image:rehearsal-7" exists
-		describe_reply other "$OTHER_DIGEST" rehearsal-7
-		aws_route "describe-images:imageTag=rehearsal-7" tag-missing,other
-		staging stage
-		expect_status 1
-		has_line "✘ after staging, rehearsal-7 points at $OTHER_DIGEST, not $DIGEST"
-	done
+	has_line "✘ $DIGEST doesn't carry the tag rehearsal-7-testing (tags: 3.1.4 )"
+	lacks_text "batch-delete-image"
 }
 
 # --- every AWS command -------------------------------------------------------------------------------------------
 
 @test "every AWS command refuses IMAGE_REPO look-alikes" {
 	local bad command
-	for command in check-free login check-build stage; do
+	for command in login check-build; do
 		for bad in "$REGISTRY/ascp2" "$REGISTRY/other" "$REGISTRY/ascp/x" "$REGISTRY" "x$REPO" \
 			"$ACCOUNT.dkr.ecr.us-west-2.amazonaws.com.evil.example/ascp" "public.ecr.aws/ascp/ascp" "$REPO"$'\n'; do
 			export IMAGE_REPO=$bad
@@ -551,7 +404,7 @@ describe-images $ECR_ARGS --image-ids imageDigest=$DIGEST $TIMEOUTS | retry=stan
 
 @test "every AWS command needs the repo's region and the retry settings" {
 	local command
-	for command in check-free login check-build stage; do
+	for command in login check-build; do
 		AWS_REGION=us-east-1 staging "$command"
 		expect_status 1
 		has_line "✘ AWS_REGION us-east-1 is not the repo's region (us-west-2)"
@@ -566,33 +419,13 @@ describe-images $ECR_ARGS --image-ids imageDigest=$DIGEST $TIMEOUTS | retry=stan
 	expect_eq "$(count_lines "$FAKE_DIR/docker.calls")" 0
 }
 
-@test "check-free and stage refuse bad tag shapes and a tag of the other mode" {
-	local command bad
-	for command in check-free stage; do
-		for bad in 3.1.5 rehearsal- rehearsal-7a rehearsal-7-testing latest; do
-			export PRACTICE=true STAGE_TAG=$bad
-			staging "$command"
-			expect_status 1
-			has_line "✘ practice run, but STAGE_TAG $bad is not rehearsal-<run id>"
-		done
-		for bad in rehearsal-1 3.1 v3.1.5 3.1.5-testing 03.1.5; do
-			export PRACTICE=false STAGE_TAG=$bad
-			staging "$command"
-			expect_status 1
-			has_line "✘ real run, but STAGE_TAG $bad is not X.Y.Z"
-		done
-	done
-	expect_eq "$(count_lines "$FAKE_DIR/aws.calls")" 0
-}
-
 @test "the temp directory is removed after every command" {
 	export TMPDIR="$BATS_TEST_TMPDIR/tmp"
 	mkdir -p "$TMPDIR"
-	fresh_stage_routes
-	staging stage
+	echo fake-ecr-password >"$FAKE_DIR/aws/password.out"
+	aws_route get-login-password password
+	staging login
 	expect_status 0
-	setup
-	export TMPDIR="$BATS_TEST_TMPDIR/tmp"
 	good_build_routes
 	staging check-build
 	expect_status 0
@@ -604,10 +437,10 @@ describe-images $ECR_ARGS --image-ids imageDigest=$DIGEST $TIMEOUTS | retry=stan
 	for command in "" nope; do
 		staging "$command"
 		expect_status 2
-		has_line "usage: $SCRIPT no-env-credentials | check-free | login | logout | check-build | stage"
+		has_line "usage: $SCRIPT no-env-credentials | login | logout | check-build"
 	done
 	staging
 	expect_status 2
-	has_line "usage: $SCRIPT no-env-credentials | check-free | login | logout | check-build | stage"
+	has_line "usage: $SCRIPT no-env-credentials | login | logout | check-build"
 	expect_eq "$(count_lines "$FAKE_DIR/aws.calls")" 0
 }

@@ -5,26 +5,19 @@
 #
 #   no-env-credentials  fails if AWS credentials, or a pointer to them, are in the job environment (they must only
 #                       come from step outputs)
-#   check-free          fails if STAGE_TAG is already in the repo
 #   login               docker login to the registry
 #   logout              docker logout from the registry (a quiet success if there is nothing to log out of)
 #   check-build         checks the image the build pushed, then writes digest=<DIGEST> to $GITHUB_OUTPUT
-#   stage               adds STAGE_TAG to DIGEST, without rebuilding or copying anything
 #
 # Inputs (environment):
 #   IMAGE_REPO          <account>.dkr.ecr.<region>.amazonaws.com/ascp (all but no-env-credentials)
-#   AWS_REGION          must be the repo's region (check-free, login, check-build, stage)
-#   AWS_RETRY_MODE, AWS_MAX_ATTEMPTS   must be set; the AWS CLI does the retries (check-free, login, check-build,
-#                       stage)
-#   PRACTICE            true or false (check-free, check-build, stage)
-#   STAGE_TAG           X.Y.Z, or rehearsal-<run id> in a practice run (check-free, stage)
-#   DIGEST              sha256:<64 hex>, the image index (check-build, stage)
-#   TESTING_TAG         the tag the build pushed, which DIGEST must still carry (check-build, stage)
-#   VERSION, ROOTFS, GITHUB_OUTPUT                     (check-build)
+#   AWS_REGION          must be the repo's region (login, check-build)
+#   AWS_RETRY_MODE, AWS_MAX_ATTEMPTS   must be set; the AWS CLI does the retries (login, check-build)
+#   PRACTICE, DIGEST, TESTING_TAG, VERSION, ROOTFS, GITHUB_OUTPUT   (check-build)
 #
-# A practice image and a real release must never share a digest: ECR's lifecycle rules delete by digest, so the
-# rule that removes old practice images would remove the release too. Build labels already make that impossible;
-# check-build and stage also refuse a digest that carries a tag of the other mode.
+# A practice image and a real release must never share a digest, so a practice image can never be taken for a
+# release. Build labels already make that impossible; check-build also refuses a digest that carries a tag of the
+# other mode.
 #
 # No credentials are written or printed. Bash 3.2 compatible: `set -e` is off inside functions called from `if`,
 # `||` or `&&`, so every command's exit status is tested by hand.
@@ -35,7 +28,6 @@ readonly REPO_NAME=ascp
 readonly REPO_RE='^([0-9]{12})\.dkr\.ecr\.([a-z]{2}(-[a-z]+)+-[0-9])\.amazonaws\.com/ascp$'
 readonly VERSION_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
 readonly RELEASE_TAG_RE='^[0-9]+\.[0-9]+\.[0-9]+(-testing)?$'
-readonly REHEARSAL_RE='^rehearsal-[0-9]+$'
 readonly DIGEST_RE='^sha256:[0-9a-f]{64}$'
 readonly BINARY=bin/secrets-store-csi-driver-provider-aws
 readonly MODULE=github.com/aws/secrets-store-csi-driver-provider-aws
@@ -110,17 +102,6 @@ require_practice() {
 	fi
 }
 
-# STAGE_TAG is X.Y.Z in a real run and rehearsal-<run id> in a practice run, nothing else.
-require_stage_tag() {
-	require STAGE_TAG
-	if [[ "$PRACTICE" == true && ! "$STAGE_TAG" =~ $REHEARSAL_RE ]]; then
-		fail "practice run, but STAGE_TAG $(printf '%q' "$STAGE_TAG") is not rehearsal-<run id>"
-	fi
-	if [[ "$PRACTICE" == false && ! "$STAGE_TAG" =~ $VERSION_RE ]]; then
-		fail "real run, but STAGE_TAG $(printf '%q' "$STAGE_TAG") is not X.Y.Z"
-	fi
-}
-
 require_digest() {
 	require DIGEST
 	if [[ ! "$DIGEST" =~ $DIGEST_RE ]]; then
@@ -139,11 +120,6 @@ ecr() {
 	aws ecr "$operation" --registry-id "$registry_id" --repository-name "$REPO_NAME" --region "$region" "$@" \
 		--output json $AWS_TIMEOUTS >"$work_dir/out" 2>"$work_dir/err" || rc=$?
 	return "$rc"
-}
-
-# The last call failed with this AWS error name (not just any failure).
-error_is() {
-	grep -qF "An error occurred ($1)" "$work_dir/err"
 }
 
 # Prints the last call's error output (AWS error text; no credentials) to stderr.
@@ -193,8 +169,7 @@ check_mode_separation() {
 			bad=$tag
 		fi
 		if [[ -n "$bad" ]]; then
-			# Always remove the practice tag: a release image must keep its release tags, or the practice
-			# cleanup rule would delete it.
+			# Always remove the practice tag, never a release tag.
 			remove=$bad
 			if [[ "$PRACTICE" == true ]]; then
 				remove=$TESTING_TAG
@@ -247,26 +222,6 @@ read_manifest() {
 	ok "$DIGEST is an image index ($media_type)"
 }
 
-# Sets tag_digest to the digest STAGE_TAG points at, or "" if the tag isn't in the repo.
-read_stage_tag() {
-	local rc=0
-	tag_digest=""
-	ecr describe-images --image-ids "imageTag=$STAGE_TAG" || rc=$?
-	if ((rc != 0)); then
-		if error_is ImageNotFoundException; then
-			return 0
-		fi
-		show_error
-		fail "could not check $STAGE_TAG (exit $rc)"
-	fi
-	if ! tag_digest=$(jq -er '
-		if (.imageDetails | length) != 1 then error("expected 1 image") else . end
-		| .imageDetails[0].imageDigest | select(type == "string" and test("^sha256:[0-9a-f]{64}$"))
-	' "$work_dir/out"); then
-		fail "could not check $STAGE_TAG (unexpected reply)"
-	fi
-}
-
 # --- commands ----------------------------------------------------------------------------------------------------
 
 cmd_no_env_credentials() {
@@ -283,23 +238,6 @@ cmd_no_env_credentials() {
 		fail "AWS credentials must reach steps only through step outputs (check output-env-credentials)"
 	fi
 	ok "no AWS credentials in the job environment"
-}
-
-cmd_check_free() {
-	parse_repo check-region
-	require_retries
-	require_practice
-	require_stage_tag
-	make_work_dir
-	read_stage_tag
-	if [[ -n "$tag_digest" && "$PRACTICE" == true ]]; then
-		fail "$STAGE_TAG is already staged (at $tag_digest); tags there can't be moved, so start a new run"
-	fi
-	if [[ -n "$tag_digest" ]]; then
-		fail "$STAGE_TAG is already staged (at $tag_digest); tags there can't be moved, so re-run the failed jobs" \
-			"of the run that staged it, or release a new version"
-	fi
-	ok "$STAGE_TAG is free"
 }
 
 cmd_login() {
@@ -426,64 +364,15 @@ check_binary() {
 	ok "$arch binary: linux/$arch, no cgo, version $VERSION"
 }
 
-cmd_stage() {
-	local rc=0
-	parse_repo check-region
-	require_retries
-	require_practice
-	require_stage_tag
-	require_digest
-	require TESTING_TAG
-	if [[ "$TESTING_TAG" != "$STAGE_TAG-testing" ]]; then
-		fail "TESTING_TAG $(printf '%q' "$TESTING_TAG") is not $STAGE_TAG-testing"
-	fi
-	make_work_dir
-
-	read_digest_tags
-	# The digest must still be this run's build: a later build of the same version moves the -testing tag.
-	# Checked first, so check_mode_separation only ever names a tag that is on this digest.
-	check_testing_tag
-	check_mode_separation
-
-	read_stage_tag
-	if [[ "$tag_digest" == "$DIGEST" ]]; then
-		ok "$IMAGE_REPO:$STAGE_TAG is already staged at $DIGEST"
-		return 0
-	fi
-	if [[ -n "$tag_digest" ]]; then
-		fail "$STAGE_TAG already points at $tag_digest, not $DIGEST"
-	fi
-
-	read_manifest
-	ecr put-image --image-tag "$STAGE_TAG" --image-digest "$DIGEST" --image-manifest "file://$work_dir/manifest" \
-		--image-manifest-media-type "$media_type" || rc=$?
-	if ((rc != 0)); then
-		if error_is ImageTagAlreadyExistsException || error_is ImageAlreadyExistsException; then
-			echo "  the tag already exists; checking where it points" >&2
-		else
-			show_error
-			fail "could not add $STAGE_TAG to $DIGEST (exit $rc)"
-		fi
-	fi
-
-	read_stage_tag
-	if [[ "$tag_digest" != "$DIGEST" ]]; then
-		fail "after staging, $STAGE_TAG points at ${tag_digest:-nothing}, not $DIGEST"
-	fi
-	ok "staged $IMAGE_REPO:$STAGE_TAG@$DIGEST"
-}
-
 # --- main --------------------------------------------------------------------------------------------------------
 
 case "${1:-}" in
 no-env-credentials) cmd_no_env_credentials ;;
-check-free) cmd_check_free ;;
 login) cmd_login ;;
 logout) cmd_logout ;;
 check-build) cmd_check_build ;;
-stage) cmd_stage ;;
 *)
-	echo "usage: $0 no-env-credentials | check-free | login | logout | check-build | stage" >&2
+	echo "usage: $0 no-env-credentials | login | logout | check-build" >&2
 	exit 2
 	;;
 esac

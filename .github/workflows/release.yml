@@ -1,18 +1,17 @@
 name: Release
 
-# Builds the image once (linux/amd64 + linux/arm64), runs the integration tests on that exact digest, then adds the
-# release tag to that digest in the private staging repo. Nothing is published to ECR Public.
+# Builds the image once (linux/amd64 + linux/arm64), pushes it to the private staging repo, and runs the
+# integration tests on that exact digest. Nothing is published to ECR Public.
 #
-# "Practice run" (ticked by default) uses the version already on main and tags rehearsal-<run id>, which the
-# staging repo deletes after 88 days. Untick it for a real release: that writes a <version> tag that can't be moved.
+# "Practice run" (ticked by default) uses the version already on main and tags rehearsal-<run id>-testing. Untick it
+# for a real release: that tags <version>-testing. The staging repo deletes every image after 88 days.
 #
 # Re-run buttons:
-# - Re-run failed jobs after build succeeded (integ or stage failed): reuses build's digest; no rebuild.
-# - Re-run failed jobs after build failed: builds again from scratch; the new digest replaces the -testing tag.
-# - Re-run the stage job alone after it succeeded: "already staged", success.
-# - Re-run all jobs before stage ran (e.g. integ failed): rebuilds and tests the new digest. Expected.
-# - Re-run all jobs after stage ran: fails at "Check the tag is free" on purpose (the tag can't be moved). Start a
-#   new run instead (practice: new run id, so new tags; real: a new version).
+# - Re-run failed jobs after build succeeded (integ failed): reuses build's digest; no rebuild.
+# - Re-run failed jobs after build failed: builds again from scratch (the version check isn't re-run).
+# - Re-run all jobs: checks the version again, then builds from scratch.
+# - A rebuild moves <version>-testing to its new digest, so the last build of a version wins. Don't re-run an
+#   older run of the same version. (Practice runs each have their own tag.)
 
 on:
   workflow_dispatch:
@@ -22,7 +21,7 @@ on:
         required: true
         type: string
       practice:
-        description: 'Practice run: uses the version already on main and tags rehearsal-<run id>, deleted after 88 days. Untick for a real release.'
+        description: 'Practice run: uses the version already on main and tags rehearsal-<run id>-testing. Untick for a real release.'
         type: boolean
         default: true
 
@@ -68,7 +67,7 @@ jobs:
   build:
     name: Build and push
     needs: validate-version
-    # Only the real repo has the staging role; a fork run skips build, integ and stage instead of failing.
+    # Only the real repo has the staging role; a fork run skips build and integ instead of failing.
     if: github.repository == 'aws/secrets-store-csi-driver-provider-aws'
     runs-on: ubuntu-latest
     environment: staging
@@ -86,9 +85,8 @@ jobs:
     outputs:
       digest: ${{ steps.check.outputs.digest }}
       imageRepo: ${{ steps.tags.outputs.imageRepo }}
-      region: ${{ steps.tags.outputs.region }}
-      accountId: ${{ steps.tags.outputs.accountId }}
       testingTag: ${{ steps.tags.outputs.testingTag }}
+      # The version tag name: X.Y.Z, or rehearsal-<run id> in a practice run.
       stageTag: ${{ steps.tags.outputs.stageTag }}
     steps:
       - name: Harden Runner
@@ -143,17 +141,6 @@ jobs:
 
       - name: Check no AWS credentials reached the job environment
         run: bash .github/scripts/staging-image.sh no-env-credentials
-
-      - name: Check the tag is free
-        run: bash .github/scripts/staging-image.sh check-free
-        env:
-          AWS_ACCESS_KEY_ID: ${{ steps.aws1.outputs.aws-access-key-id }}
-          AWS_SECRET_ACCESS_KEY: ${{ steps.aws1.outputs.aws-secret-access-key }}
-          AWS_SESSION_TOKEN: ${{ steps.aws1.outputs.aws-session-token }}
-          AWS_REGION: ${{ steps.tags.outputs.region }}
-          IMAGE_REPO: ${{ steps.tags.outputs.imageRepo }}
-          STAGE_TAG: ${{ steps.tags.outputs.stageTag }}
-          PRACTICE: ${{ inputs.practice }}
 
       - name: Log in to the staging registry
         run: bash .github/scripts/staging-image.sh login
@@ -238,56 +225,3 @@ jobs:
     secrets:
       ROLE_ARN: ${{ secrets.ROLE_ARN }}
       POD_IDENTITY_ROLE_ARN: ${{ secrets.POD_IDENTITY_ROLE_ARN }}
-
-  stage:
-    name: Stage
-    needs: [build, integ]
-    # Keep this guard in any future `if:`.
-    if: github.repository == 'aws/secrets-store-csi-driver-provider-aws'
-    runs-on: ubuntu-latest
-    environment: staging
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      id-token: write
-    env:
-      AWS_RETRY_MODE: standard
-      AWS_MAX_ATTEMPTS: '5'
-    steps:
-      - name: Harden Runner
-        uses: step-security/harden-runner@9af89fc71515a100421586dfdb3dc9c984fbf411 # v2.19.4
-        with:
-          egress-policy: audit
-
-      - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          persist-credentials: false
-
-      - name: Get AWS credentials
-        id: aws
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
-        with:
-          role-to-assume: ${{ vars.STAGING_PUSH_ROLE_ARN }}
-          role-session-name: ascp-release-stage-${{ github.run_id }}-${{ github.run_attempt }}
-          aws-region: ${{ needs.build.outputs.region }}
-          allowed-account-ids: ${{ needs.build.outputs.accountId }}
-          mask-aws-account-id: false
-          output-credentials: true
-          output-env-credentials: false
-
-      - name: Check no AWS credentials reached the job environment
-        run: bash .github/scripts/staging-image.sh no-env-credentials
-
-      - name: Add the stage tag to the tested digest
-        run: bash .github/scripts/staging-image.sh stage
-        env:
-          AWS_ACCESS_KEY_ID: ${{ steps.aws.outputs.aws-access-key-id }}
-          AWS_SECRET_ACCESS_KEY: ${{ steps.aws.outputs.aws-secret-access-key }}
-          AWS_SESSION_TOKEN: ${{ steps.aws.outputs.aws-session-token }}
-          AWS_REGION: ${{ needs.build.outputs.region }}
-          IMAGE_REPO: ${{ needs.build.outputs.imageRepo }}
-          DIGEST: ${{ needs.build.outputs.digest }}
-          STAGE_TAG: ${{ needs.build.outputs.stageTag }}
-          TESTING_TAG: ${{ needs.build.outputs.testingTag }}
-          PRACTICE: ${{ inputs.practice }}

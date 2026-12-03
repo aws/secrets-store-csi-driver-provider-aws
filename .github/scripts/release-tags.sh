@@ -5,7 +5,7 @@
 #   region      the registry's region
 #   accountId   the registry's account
 #   testingTag  the tag the build pushes: <version>-testing, or rehearsal-<run id>-testing in a practice run
-#   stageTag    the tag the stage job adds: <version>, or rehearsal-<run id> in a practice run
+#   stageTag    the version tag name: <version>, or rehearsal-<run id> in a practice run
 #   buildArgs   the LDFLAGS build arg that stamps the version into the binary
 #   labels      image labels with the commit, the run id + attempt and the mode, so no two runs (and no practice
 #               run and real run) can build the same image digest
@@ -75,7 +75,7 @@ $LABEL_PREFIX.mode=$mode"
 echo "✔ $mode run"
 echo "  image repo:  $STAGING_REGISTRY/ascp"
 echo "  build tag:   $testing_tag"
-echo "  stage tag:   $stage_tag"
+echo "  version tag: $stage_tag"
 echo "  build args:  $build_args"
 echo "  labels:"
 printf '%s\n' "$labels" | sed 's/^/    /'
