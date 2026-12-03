@@ -213,6 +213,19 @@ has_text() {
 	has_text "actual: $R:3.1.3"
 }
 
+@test "in GitHub Actions, an empty PRIVTAG fails before any image is read" {
+	check_image "$R:3.1.4" EXPECT_DIGEST="" PRIVTAG="" GITHUB_ACTIONS=true
+	failed
+	has_text "PRIVTAG is empty: the pod image can't be checked"
+	expect_eq "$(kubectl_calls)" 0
+}
+
+@test "outside GitHub Actions, an empty PRIVTAG (the chart's default tag) still passes" {
+	check_image "$R:3.1.4" EXPECT_DIGEST="" PRIVTAG=""
+	passed
+	has_text "provider image: $R:3.1.4"
+}
+
 @test "a kubectl warning on stderr doesn't end up in the image: passes" {
 	check_image "$R:3.1.5-testing@$D" EXPECT_DIGEST="$D" PRIVTAG="3.1.5-testing@$D" STUB_WARN=1
 	passed

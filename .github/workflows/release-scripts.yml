@@ -11,6 +11,8 @@ on:
       - '.github/workflows/release.yml'
       - '.github/workflows/integ.yml'
       - 'Makefile'
+      - 'Dockerfile'
+      - 'server/server.go'
       - 'charts/secrets-store-csi-driver-provider-aws/**'
       - 'tests/integration.bats.template'
       - 'tests/helpers.bash'

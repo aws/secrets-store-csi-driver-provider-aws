@@ -89,6 +89,15 @@ RELEASE_TAGS_EOF"
 	expect_eq "$(xargs printf '%s\n' <<<"${line#buildArgs=LDFLAGS=}")" "$(tr ' ' '\n' <<<"$flags")"
 }
 
+# The linker ignores a -X for a variable that doesn't exist, so a renamed or moved variable would ship unstamped.
+@test "server.Version and server.ProviderVersion still exist where the -X flags point" {
+	local file="$REAL_REPO/server/server.go" name
+	expect_eq "$(grep -cx 'package server' "$file" || true)" 1
+	for name in Version ProviderVersion; do
+		expect_eq "$name: $(grep -cE "^var $name( |$)" "$file" || true)" "$name: 1"
+	done
+}
+
 @test "another region and account are read from the registry" {
 	export STAGING_REGISTRY=111122223333.dkr.ecr.ap-southeast-1.amazonaws.com
 	run_tags

@@ -147,7 +147,9 @@ jobs:
           # input, so the tests can check PRIVTAG against it.
           EXPECT_DIGEST: ${{ inputs.imageDigest }}
           GITHUB_ACTOR: ${{ github.actor }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Only a GHCR image (pull request builds) needs the token, as the cluster's pull secret. Other images
+          # get none, so it never reaches the cluster.
+          GITHUB_TOKEN: ${{ startsWith(inputs.imageRepo, 'ghcr.io/') && secrets.GITHUB_TOKEN || '' }}
           REGION: us-west-2
           FAILOVERREGION: us-east-2
 

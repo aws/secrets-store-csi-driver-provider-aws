@@ -180,6 +180,35 @@ good_release() {
 	run_check
 	expect_status 1
 	expect_results ok ok "✘ repo files don't match 3.2.1: values.yaml image.repository $refused; values.yaml image.tag $refused" ok ok
+	lacks_text "Error:"
+}
+
+@test "a --- or ... line is refused, even when yq reads the right value" {
+	local case file where text reason="has a --- or ... line (these files must not use YAML document markers)"
+	# yq answers 3.2.1 for each of these. In the first 3, Helm would read an empty or other document; the last is
+	# refused anyway, as the files never need a marker.
+	for case in \
+		"chart_yaml|start|---\n---\n" \
+		"chart_yaml|start|# c\n---\n" \
+		"chart_yaml|end|---\nother: x\n" \
+		"values_yaml|end|...\n"; do
+		IFS='|' read -r file where text <<<"$case"
+		common_setup
+		good_release 3.2.1
+		if [[ "$where" == start ]]; then
+			{ printf '%b' "$text"; cat "$("$file")"; } >"$BATS_TEST_TMPDIR/new.yaml"
+			mv "$BATS_TEST_TMPDIR/new.yaml" "$("$file")"
+		else
+			printf '%b' "$text" >>"$("$file")"
+		fi
+		run_check
+		expect_status 1
+		if [[ "$file" == chart_yaml ]]; then
+			expect_results ok ok "✘ repo files don't match 3.2.1: Chart.yaml $reason" ok ok
+		else
+			expect_results ok ok "✘ repo files don't match 3.2.1: values.yaml $reason" ok ok
+		fi
+	done
 }
 
 @test "a missing yq is refused" {
@@ -246,14 +275,26 @@ good_release() {
 	good_release 3.1.2
 	run_check
 	expect_status 1
-	expect_results ok ok ok ok "✘ 3.1.2 is already on ECR Public"
+	expect_results ok ok ok ok "✘ already on ECR Public: 3.1.2, 3.1.2-linux-amd64, 3.1.2-linux-arm64"
 }
 
 @test "the current release itself is refused" {
 	good_release 3.2.0
 	run_check
 	expect_status 1
-	expect_results ok ok ok ok "✘ 3.2.0 is already on ECR Public"
+	expect_results ok ok ok ok "✘ already on ECR Public: 3.2.0, 3.2.0-linux-amd64, 3.2.0-linux-arm64"
+}
+
+@test "a version with only an architecture tag on ECR Public is refused" {
+	local arch
+	for arch in amd64 arm64; do
+		common_setup
+		good_release 3.2.1
+		crane_tags 3.2.0 "3.2.1-linux-$arch"
+		run_check
+		expect_status 1
+		expect_results ok ok ok ok "✘ already on ECR Public: 3.2.1-linux-$arch"
+	done
 }
 
 @test "a version lower than the current release is refused" {

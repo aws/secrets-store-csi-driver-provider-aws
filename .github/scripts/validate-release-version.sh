@@ -5,7 +5,8 @@
 #   1. VERSION is X.Y.Z
 #   2. Makefile, Chart.yaml and values.yaml all say VERSION
 #   3. no git tag VERSION exists yet
-#   4. VERSION is not on ECR Public yet and is higher than the newest version there
+#   4. VERSION (and its -linux-amd64 / -linux-arm64 tags) is not on ECR Public yet and is higher than the newest
+#      version there
 #
 # Every check runs and prints one line (✔, ✘ or – skipped). If any check failed, it prints the number of
 # problems and exits 1. It uses no AWS credentials: crane lists the ECR Public tags, anonymously on the CI runner.
@@ -112,9 +113,17 @@ readonly YAML_REFUSED="is missing, not a one-line string, or the file is not val
 
 # yaml_value <file> <path> : prints the string at <path>. Fails (yq -e) if it is missing, not a string, or holds a
 # newline, or if the file isn't valid YAML. A block value (`tag: |`) ends in a newline that $(...) would strip, so
-# the check would pass while Helm gets "3.1.5\n"; refusing newlines closes that.
+# the check would pass while Helm gets "3.1.5\n"; refusing newlines closes that. yq's own error is dropped: the ✘
+# line gives the reason.
 yaml_value() {
-	yq -e "$2 | select(tag == \"!!str\" and (test(\"\\n\") | not))" "$1"
+	yq -e "$2 | select(tag == \"!!str\" and (test(\"\\n\") | not))" "$1" 2>/dev/null
+}
+
+# has_document_marker <file> : true if a line starts with `---` or `...`, i.e. the file may hold more than one YAML
+# document. yq reads each document on its own and skips one that is empty or lacks the key, so `---`, `---`,
+# `version: 3.2.1` would pass while Helm reads the empty first document. The chart files need neither marker.
+has_document_marker() {
+	grep -qE '^(---|\.\.\.)([[:space:]]|$)' "$1"
 }
 
 # deployment/aws-provider-installer.yaml is not checked on purpose: it is served straight from main, so it is bumped
@@ -159,20 +168,26 @@ check_repo_files() {
 
 	# Chart.yaml and values.yaml are read with yq, as release-chart.yml does, so both read the same values (a
 	# repeated key gives the last value in both).
-	if ! value=$(yaml_value "$chart" .version); then
+	if has_document_marker "$chart"; then
+		reasons="$reasons; Chart.yaml has a --- or ... line (these files must not use YAML document markers)"
+	elif ! value=$(yaml_value "$chart" .version); then
 		reasons="$reasons; Chart.yaml version $YAML_REFUSED"
 	elif [[ "$value" != "$VERSION" ]]; then
 		reasons="$reasons; Chart.yaml says $(printf '%q' "$value")"
 	fi
-	if ! value=$(yaml_value "$values" .image.repository); then
-		reasons="$reasons; values.yaml image.repository $YAML_REFUSED"
-	elif [[ "$value" != "$PUBLIC_REPO" ]]; then
-		reasons="$reasons; values.yaml image.repository is $(printf '%q' "$value"), not $PUBLIC_REPO"
-	fi
-	if ! value=$(yaml_value "$values" .image.tag); then
-		reasons="$reasons; values.yaml image.tag $YAML_REFUSED"
-	elif [[ "$value" != "$VERSION" ]]; then
-		reasons="$reasons; values.yaml image.tag says $(printf '%q' "$value")"
+	if has_document_marker "$values"; then
+		reasons="$reasons; values.yaml has a --- or ... line (these files must not use YAML document markers)"
+	else
+		if ! value=$(yaml_value "$values" .image.repository); then
+			reasons="$reasons; values.yaml image.repository $YAML_REFUSED"
+		elif [[ "$value" != "$PUBLIC_REPO" ]]; then
+			reasons="$reasons; values.yaml image.repository is $(printf '%q' "$value"), not $PUBLIC_REPO"
+		fi
+		if ! value=$(yaml_value "$values" .image.tag); then
+			reasons="$reasons; values.yaml image.tag $YAML_REFUSED"
+		elif [[ "$value" != "$VERSION" ]]; then
+			reasons="$reasons; values.yaml image.tag says $(printf '%q' "$value")"
+		fi
 	fi
 
 	if [[ -n "$reasons" ]]; then
@@ -223,7 +238,7 @@ check_git_tag() {
 # saved registry login, so the call is anonymous; locally crane uses a saved Docker login for public.ecr.aws if there
 # is one. `timeout` bounds the whole call on the CI runner. macOS has no `timeout`, so a local run has no time limit.
 check_registry() {
-	local rc=0 tags newest
+	local rc=0 tags newest tag found=""
 
 	if ((version_ok == 0)); then
 		skip "ECR Public check needs a valid version"
@@ -246,9 +261,15 @@ check_registry() {
 		return
 	fi
 
+	# The release publishes X.Y.Z, X.Y.Z-linux-amd64 and X.Y.Z-linux-arm64; any one of them already there is refused.
+	for tag in "$VERSION" "$VERSION-linux-amd64" "$VERSION-linux-arm64"; do
+		if grep -qxF -- "$tag" <<<"$tags"; then
+			found="$found${found:+, }$tag"
+		fi
+	done
 	newest=$(grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' <<<"$tags" | sort -V | tail -n 1 || true)
-	if grep -qxF -- "$VERSION" <<<"$tags"; then
-		fail "$VERSION is already on ECR Public"
+	if [[ -n "$found" ]]; then
+		fail "already on ECR Public: $found"
 	elif [[ -z "$newest" ]]; then
 		fail "no X.Y.Z tags on ECR Public"
 	elif [[ "$(printf '%s\n%s\n' "$newest" "$VERSION" | sort -V | tail -n 1)" != "$VERSION" ]]; then

@@ -414,6 +414,21 @@ describe-images $ECR_ARGS --image-ids imageDigest=$DIGEST $TIMEOUTS | retry=stan
 	expect_eq "$(cat "$GITHUB_OUTPUT")" ""
 }
 
+# check-build reads the binary at BINARY and expects CGO_ENABLED=0 and one -ldflags. The Dockerfile is what makes
+# that true; if it changes, this test fails instead of the first real release.
+@test "check-build: the Dockerfile still builds the binary check-build expects" {
+	local dockerfile="$REAL_REPO/Dockerfile" binary build_lines
+	local hint="update the Dockerfile and check_binary in staging-image.sh together"
+	binary=$(sed -nE 's/^readonly BINARY=//p' "$SCRIPT")
+	expect_eq "$binary" bin/secrets-store-csi-driver-provider-aws
+	expect_eq "$(grep -cxF 'ENV CGO_ENABLED=0' "$dockerfile" || true) ($hint)" "1 ($hint)"
+	build_lines=$(grep -E '^RUN go build ' "$dockerfile" || true)
+	expect_eq "$build_lines ($hint)" \
+		"RUN go build -v -ldflags \"\${LDFLAGS}\" -o _output/secrets-store-csi-driver-provider-aws ($hint)"
+	expect_eq "$(grep -cxE "COPY --from=go +/workdir/_output/secrets-store-csi-driver-provider-aws /$binary" \
+		"$dockerfile" || true) ($hint)" "1 ($hint)"
+}
+
 # --- practice / real separation ----------------------------------------------------------------------------------
 
 @test "separation: a practice build whose digest has a release tag fails" {

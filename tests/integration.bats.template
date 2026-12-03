@@ -26,10 +26,14 @@ if [[ -z "${PRIVREPO}" ]]; then
 	return 1
 fi
 
-# GHCR pull credentials are only required when running inside GitHub Actions,
-# where the provider image lives in a private GHCR repo. Local runs pull from
-# whatever PRIVREPO points at and skip the GHCR pull-secret entirely.
-if [[ "${GITHUB_ACTIONS}" == "true" ]]; then
+# GHCR pull credentials are only required in GitHub Actions when the provider
+# image lives in a private GHCR repo (pull request builds). Images on ECR, and
+# local runs, need no GitHub token in the cluster, so the GHCR pull-secret is
+# skipped entirely.
+GHCR_PULL_SECRET_ARGS=()
+if [[ "${GITHUB_ACTIONS}" == "true" && "${PRIVREPO}" == ghcr.io/* ]]; then
+	GHCR_PULL_SECRET_ARGS=(--set-json 'imagePullSecrets=[{"name":"ghcr-secret"}]')
+
 	if [[ -z "${GITHUB_ACTOR}" ]]; then
 		echo "Error: GITHUB_ACTOR is not specified" >&2
 		return 1
@@ -66,7 +70,7 @@ setup_file() {
 
 {{AUTH_SETUP}}
 
-	if [[ "${GITHUB_ACTIONS}" == "true" ]]; then
+	if [[ ${#GHCR_PULL_SECRET_ARGS[@]} -gt 0 ]]; then
 		log "Create GHCR secret"
 		KUBECONFIG=${{KUBECONFIG_VAR}} kubectl create secret docker-registry ghcr-secret --docker-server=ghcr.io --docker-username=$GITHUB_ACTOR --docker-password=$GITHUB_TOKEN -n $NAMESPACE
 	fi
@@ -125,11 +129,8 @@ validate_jmes_mount() {
 
 	KUBECONFIG=${{KUBECONFIG_VAR}} helm package --dependency-update ../charts/secrets-store-csi-driver-provider-aws
 
-	# Only attach the GHCR pull-secret in GitHub Actions, where it was created above.
-	helm_extra_args=()
-	if [[ "${GITHUB_ACTIONS}" == "true" ]]; then
-		helm_extra_args+=(--set-json 'imagePullSecrets=[{"name":"ghcr-secret"}]')
-	fi
+	# Only attach the GHCR pull-secret when it was created above.
+	helm_extra_args=("${GHCR_PULL_SECRET_ARGS[@]}")
 
 	# Only override image.tag when PRIVTAG is set; an empty --set value renders
 	# `image: <repo>:` and breaks helm's YAML parser.
@@ -147,6 +148,12 @@ validate_jmes_mount() {
 	# image this run was given. .github/scripts/tests/image-check.bats runs the lines between the two markers
 	# below.
 	# BEGIN image-check
+	# In GitHub Actions the "Resolve image" step always sets PRIVTAG. Without it nothing below would compare the pod
+	# image, so the check would pass on any image. Local runs may leave it empty and use the chart's default tag.
+	if [[ "${GITHUB_ACTIONS:-}" == "true" && -z "${PRIVTAG:-}" ]]; then
+		echo "PRIVTAG is empty: the pod image can't be checked"
+		return 1
+	fi
 	# stderr goes to a file so a kubectl warning can't end up in the image name (`run` mixes it into $output).
 	# It is logged if the query fails, because the cluster is deleted afterwards.
 	kubectl_err="$BATS_TEST_TMPDIR/kubectl-image.err"
@@ -363,7 +370,7 @@ validate_jmes_mount() {
 		--set image.tag=$PRIVTAG \
 		--set secrets-store-csi-driver.install=false \
 		--set driverWritesSecrets=true \
-		--set-json 'imagePullSecrets=[{"name":"ghcr-secret"}]' \
+		"${GHCR_PULL_SECRET_ARGS[@]}" \
 		--wait --wait-for-jobs --timeout=60s
 
 	# Verify helm upgrade succeeded by checking provider pods exist
@@ -413,7 +420,7 @@ teardown() {
 			--set image.tag=$PRIVTAG \
 			--set secrets-store-csi-driver.install=false \
 			--set driverWritesSecrets=false \
-			--set-json 'imagePullSecrets=[{"name":"ghcr-secret"}]' \
+			"${GHCR_PULL_SECRET_ARGS[@]}" \
 			--wait --wait-for-jobs --timeout=60s
 
 		# Wait for provider pods to be ready
