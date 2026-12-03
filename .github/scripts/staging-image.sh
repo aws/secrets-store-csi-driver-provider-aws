@@ -272,8 +272,9 @@ cmd_logout() {
 	fi
 }
 
-# Checks the pushed image: it is the index the digest names, with exactly linux/amd64 and linux/arm64, the build
-# put VERSION into both binaries, and the digest carries the expected testing tag and no tag of the other mode.
+# Checks the pushed image: it is the index the digest names, with exactly linux/amd64 and linux/arm64 images (plus
+# their attestations), the build put VERSION into both binaries, and the digest carries the expected testing tag and
+# no tag of the other mode.
 cmd_check_build() {
 	local entries arch
 	parse_repo check-region
@@ -298,9 +299,17 @@ cmd_check_build() {
 	check_testing_tag
 	check_mode_separation
 
+	# Provenance and the SBOM add one attestation entry per platform (unknown/unknown), which is skipped. An entry
+	# marked as an attestation with any other platform is listed as attestation:<platform>, so it fails the check
+	# and can't stand in for an image. Every other entry has to be linux/amd64 or linux/arm64.
 	if ! entries=$(jq -r '
 		.manifests // error("no manifests")
-		| map(.platform // error("no platform") | "\(.os)/\(.architecture)\(if .variant then "/" + .variant else "" end)")
+		| map(
+			(.platform // error("no platform") | "\(.os)/\(.architecture)\(if .variant then "/" + .variant else "" end)")
+				as $platform
+			| if .annotations."vnd.docker.reference.type" != "attestation-manifest" then $platform
+			elif $platform == "unknown/unknown" then empty
+			else "attestation:\($platform)" end)
 		| sort | join(" ")
 	' "$work_dir/manifest"); then
 		fail "could not read the platforms of $DIGEST"

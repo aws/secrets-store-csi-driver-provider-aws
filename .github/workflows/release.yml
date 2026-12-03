@@ -109,7 +109,8 @@ jobs:
 
       # id-token: write covers the whole job, so every step here, setup actions and post steps included, can request
       # the job's OIDC token and with it the push role. The pins stop the pinned code from changing under us: every
-      # action by commit SHA, the binfmt and BuildKit images by digest. buildx and Go come from the runner image.
+      # action by commit SHA, the binfmt, BuildKit and SBOM scanner images by digest. buildx and Go come from the
+      # runner image.
       - name: Setup QEMU
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
         with:
@@ -157,8 +158,9 @@ jobs:
         with:
           context: .
           platforms: linux/amd64,linux/arm64
-          provenance: false
-          sbom: false
+          # Same provenance as earlier releases. Set here because the action's default on a public repo is max.
+          provenance: mode=min
+          sbom: generator=docker.io/docker/buildkit-syft-scanner:1.13.0@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430
           build-args: ${{ steps.tags.outputs.buildArgs }}
           labels: ${{ steps.tags.outputs.labels }}
           # The pushed image, and a local copy of the same build's files for the binary version check.

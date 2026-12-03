@@ -25,11 +25,9 @@ setup() {
 		AWS_CONTAINER_CREDENTIALS_RELATIVE_URI AWS_CONTAINER_CREDENTIALS_FULL_URI AWS_EC2_METADATA_SERVICE_ENDPOINT"
 	unset $CREDENTIAL_VARS
 
-	# The recorded public 3.1.4 index without its 2 attestation entries: the 2-platform index the build pushes
-	# (provenance and sbom are off). Made from recorded bytes; ECR's own reply for it is not recorded.
-	GOOD_INDEX="$BATS_TEST_TMPDIR/good-index.json"
-	jq -c '.manifests |= map(select(.platform.os != "unknown"))' "$FIXTURES/index-public-3.1.4.json" |
-		tr -d '\n' >"$GOOD_INDEX"
+	# The recorded public 3.1.4 index: 2 platforms + their 2 attestation entries, the same shape the build pushes.
+	# ECR's own reply for it is not recorded.
+	GOOD_INDEX="$FIXTURES/index-public-3.1.4.json"
 	export DIGEST="sha256:$(digest_of "$GOOD_INDEX")"
 
 	export IMAGE_REPO=$REPO AWS_REGION=us-west-2 AWS_RETRY_MODE=standard AWS_MAX_ATTEMPTS=5
@@ -209,16 +207,34 @@ describe-images $ECR_ARGS --image-ids imageDigest=$DIGEST $TIMEOUTS | retry=stan
 	expect_eq "$(cat "$GITHUB_OUTPUT")" ""
 }
 
-@test "check-build: the recorded public index, with its 2 unknown/unknown attestations, fails" {
+@test "check-build: an unknown/unknown entry not marked as an attestation fails" {
 	good_build_routes
-	DIGEST="sha256:$(digest_of "$FIXTURES/index-public-3.1.4.json")"
-	manifest_reply index "$FIXTURES/index-public-3.1.4.json"
+	jq -c '.manifests[2].annotations = null' "$GOOD_INDEX" | tr -d '\n' >"$BATS_TEST_TMPDIR/unmarked.json"
+	DIGEST="sha256:$(digest_of "$BATS_TEST_TMPDIR/unmarked.json")"
+	manifest_reply index "$BATS_TEST_TMPDIR/unmarked.json"
 	aws_route "batch-get-image:imageDigest=$DIGEST" index
 	describe_reply digest-tags "$DIGEST" rehearsal-7-testing
 	aws_route "describe-images:imageDigest=$DIGEST" digest-tags
 	staging check-build
 	expect_status 1
-	has_line "✘ expected exactly linux/amd64 and linux/arm64, found: linux/amd64 linux/arm64 unknown/unknown unknown/unknown"
+	has_line "✘ expected exactly linux/amd64 and linux/arm64, found: linux/amd64 linux/arm64 unknown/unknown"
+	expect_eq "$(cat "$GITHUB_OUTPUT")" ""
+}
+
+@test "check-build: an entry marked as an attestation can't stand in for a missing image" {
+	good_build_routes
+	# Drops the real amd64 image (entry 1) and relabels the first attestation as linux/amd64.
+	jq -c 'del(.manifests[1]) | .manifests[1].platform = {"architecture": "amd64", "os": "linux"}' "$GOOD_INDEX" |
+		tr -d '\n' >"$BATS_TEST_TMPDIR/marked-amd64.json"
+	DIGEST="sha256:$(digest_of "$BATS_TEST_TMPDIR/marked-amd64.json")"
+	manifest_reply index "$BATS_TEST_TMPDIR/marked-amd64.json"
+	aws_route "batch-get-image:imageDigest=$DIGEST" index
+	describe_reply digest-tags "$DIGEST" rehearsal-7-testing
+	aws_route "describe-images:imageDigest=$DIGEST" digest-tags
+	staging check-build
+	expect_status 1
+	has_line "✘ expected exactly linux/amd64 and linux/arm64, found: attestation:linux/amd64 linux/arm64"
+	expect_eq "$(cat "$GITHUB_OUTPUT")" ""
 }
 
 @test "check-build: a media type that isn't an index fails" {
