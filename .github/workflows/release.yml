@@ -1,11 +1,11 @@
 name: Release
 
 # Builds the image once (linux/amd64 + linux/arm64), pushes it to the private staging repo, runs the integration
-# tests on that exact digest, then copies that same digest to ECR Public under the three version tags and signs it
-# with cosign, checks anonymously, with no AWS credentials, that each of them serves it, runs the integration tests
-# again on the public image, points the six alias tags at it, latest last, checks anonymously that each alias
-# serves it and that the signature verifies, and finally, in a real run, opens a pull request that points
-# deployment/aws-provider-installer.yaml at the new version.
+# tests on that exact digest, then copies that same digest to ECR Public with no tag, signs it with cosign and only
+# then points the three version tags at it, checks anonymously, with no AWS credentials, that each of them serves
+# it, runs the integration tests again on the public image, points the six alias tags at it, latest last, checks
+# anonymously that each alias serves it and that the signature verifies, and finally, in a real run, opens a pull
+# request that points deployment/aws-provider-installer.yaml at the new version.
 #
 # "Practice run" (ticked by default) uses the version already on main and tags rehearsal-<run id>-testing. It
 # publishes to the sandbox public repo (the sandbox environment, no approval), under rehearsal-<run id> tags only.
@@ -21,16 +21,21 @@ name: Release
 # - Re-run failed jobs after build failed: builds again from scratch (the version check isn't re-run).
 # - Re-run all jobs: checks the version again, then builds from scratch.
 # - A rebuild moves <version>-testing to its new digest, so the last build of a version wins. Don't re-run an
-#   older run of the same version. (Practice runs each have their own tag.)
-# - Re-running publish-version-tags (after it failed or succeeded): skips the version tags already on build's
-#   digest and writes only the rest, and skips the signing if build's digest is already signed by this workflow.
-#   A real run waits for approval again.
-# - "Sign the tested image" failed: the version tags are already public, unsigned. Re-run publish-version-tags
-#   (a real run waits for approval again): it finds the tags already written and only signs.
+#   older run of the same version: publish-version-tags refuses a build that lost its -testing tag, unless its
+#   first version tag is already public on it (then it finishes). (Practice runs each have their own tag.)
+# - Re-running publish-version-tags (after it failed or succeeded): copies the image again only if its first
+#   version tag isn't on build's digest yet, skips the signing if build's digest is already signed by this
+#   workflow, and writes only the version tags not on it yet. A real run waits for approval again.
+# - "Copy the tested image to the public repo, with no tag" or "Sign the tested image" failed: this attempt wrote
+#   no version tag (tags an earlier attempt wrote stay). After a first attempt, the image may be left in the
+#   public repo with no tag (signed or not); nothing deletes it, as ECR Public has no lifecycle rules, but no tag
+#   points at it. Re-run publish-version-tags (a real run waits for approval again): it copies or signs as
+#   needed, then tags. If a later build moved <version>-testing and no version tag is public yet, the copy step
+#   refuses instead: release from the newer run.
 # - "Check the version tags are free" failed because a tag is on another digest: nothing was written. This
 #   workflow can't move a public version tag, so start a new run (practice) or release a new version (real).
-# - "Copy the tested image to the version tags" stopped on a tag that points at another digest: don't re-run;
-#   check that tag first.
+# - "Copy the tested image to the public repo, with no tag" or "Point the version tags at the signed image"
+#   stopped on a tag that points at another digest: don't re-run; check that tag first.
 # - verify-image failed: it only reads and needs no approval, so re-run it alone (Re-run failed jobs). If it said a
 #   tag "is on another image", don't re-run; check that tag first.
 # - public-image-integ failed: nothing was moved; Re-run failed jobs re-tests the same public image.
@@ -280,7 +285,7 @@ jobs:
       AWS_RETRY_MODE: standard
       AWS_MAX_ATTEMPTS: '5'
     outputs:
-      publicRepo: ${{ steps.copy.outputs.publicRepo }}
+      publicRepo: ${{ steps.write.outputs.publicRepo }}
     steps:
       - name: Harden Runner
         uses: step-security/harden-runner@9af89fc71515a100421586dfdb3dc9c984fbf411 # v2.19.4
@@ -356,9 +361,10 @@ jobs:
           DIGEST: ${{ needs.build.outputs.digest }}
           VERSION_TAGS: ${{ steps.tags.outputs.versionTags }}
 
-      - name: Copy the tested image to the version tags
-        id: copy
-        run: bash .github/scripts/publish-image.sh copy-version-tags
+      # By digest, with no tag: nothing in the public repo points at the image until it is signed. It then checks
+      # the public image has exactly the two platforms, before the signing.
+      - name: Copy the tested image to the public repo, with no tag
+        run: bash .github/scripts/publish-image.sh copy-image
         env:
           AWS_ACCESS_KEY_ID: ${{ steps.aws.outputs.aws-access-key-id }}
           AWS_SECRET_ACCESS_KEY: ${{ steps.aws.outputs.aws-secret-access-key }}
@@ -373,10 +379,9 @@ jobs:
           STAGING_PULL_SECRET_ACCESS_KEY: ${{ steps.pull.outputs.aws-secret-access-key }}
           STAGING_PULL_SESSION_TOKEN: ${{ steps.pull.outputs.aws-session-token }}
 
-      # Signed right after the version tags make it public, in the same job, so it is unsigned only for that short
-      # gap (or until a re-run, if signing fails). Keyless: cosign signs with this job's GitHub OIDC token (the
-      # job's id-token: write), and the publish role's keys only log it in to push the signature next to the image.
-      # Same job, so no extra approval.
+      # Signed before any version tag points at it, so a failed signing leaves no public tag on an unsigned image.
+      # Keyless: cosign signs with this job's GitHub OIDC token (the job's id-token: write), and the publish role's
+      # keys only log it in to push the signature next to the image.
       - name: Sign the tested image
         run: bash .github/scripts/sign-image.sh sign
         env:
@@ -387,7 +392,20 @@ jobs:
           PRACTICE: ${{ inputs.practice }}
           DIGEST: ${{ needs.build.outputs.digest }}
 
-      # The copy and sign steps remove their registry logins themselves, on every exit. This is a backstop for a
+      # Only after the signing. The image is already in the public repo, so this needs no staging keys.
+      - name: Point the version tags at the signed image
+        id: write
+        run: bash .github/scripts/publish-image.sh write-version-tags
+        env:
+          AWS_ACCESS_KEY_ID: ${{ steps.aws.outputs.aws-access-key-id }}
+          AWS_SECRET_ACCESS_KEY: ${{ steps.aws.outputs.aws-secret-access-key }}
+          AWS_SESSION_TOKEN: ${{ steps.aws.outputs.aws-session-token }}
+          PUBLIC_REPO: ${{ vars.PUBLIC_REPO }}
+          PRACTICE: ${{ inputs.practice }}
+          DIGEST: ${{ needs.build.outputs.digest }}
+          VERSION_TAGS: ${{ steps.tags.outputs.versionTags }}
+
+      # The copy, sign and tag steps remove their registry logins themselves, on every exit. This is a backstop for a
       # killed process.
       - name: Remove any registry logins left behind
         if: always()

@@ -160,8 +160,8 @@ crane_config() {
 	done
 }
 
-# Routes for a run that passes: both logins, the mode check, crane writes that succeed, and the
-# published manifest that is the good index. Every version tag is absent, then reads back as ours.
+# Routes for a run that passes: both logins, the mode check, crane writes that succeed (the untagged copy and the
+# tags), and the public manifest that is the good index. Every version tag is absent, then reads back as ours.
 good_routes() {
 	local tag mode=practice stage_tag
 	stage_tag=${VERSION_TAGS%% *}
@@ -176,9 +176,10 @@ good_routes() {
 	staging_tags "$stage_tag-testing"
 	crane_config "$mode"
 	: >"$FAKE_DIR/crane/ok.out"
+	crane_route copy ok
 	for tag in $(tags); do
 		tag_route "$tag" absent,ours
-		crane_route "copy:$tag" ok
+		crane_route "tag:$tag" ok
 	done
 	cp "$GOOD_INDEX" "$FAKE_DIR/crane/manifest.out"
 	crane_route manifest manifest
@@ -186,9 +187,9 @@ good_routes() {
 
 # --- call logs ---------------------------------------------------------------------------------------------------
 
-# The crane writes (copies), as "copy <tag>".
+# The crane writes to the public repo, in order: "copy" for the untagged copy, "tag <tag>" for each tag.
 crane_writes() {
-	awk '$1 == "copy" { n = split($3, a, ":"); print "copy " a[n] }' "$FAKE_DIR/crane.calls"
+	awk '$1 == "copy" { print "copy" } $1 == "tag" { print "tag " $3 }' "$FAKE_DIR/crane.calls"
 }
 
 # Number of public tag reads (crane digest), all tags or one.
@@ -471,22 +472,22 @@ digest $PROD:3.1.5-linux-arm64"
 	done
 }
 
-# --- copy-version-tags -------------------------------------------------------------------------------------------
+# --- copy-image --------------------------------------------------------------------------------------------------
 
-@test "copy: a fresh practice run copies all three tags from staging in the fixed order and reads each one back" {
+@test "copy: a fresh practice run copies the build digest from staging to the public repo with no tag" {
 	good_routes
-	publish copy-version-tags
+	publish copy-image
 	expect_status 0
 	has_line "✔ using the pull role's own credentials"
 	has_line "✔ $STAGING_REPO@$DIGEST carries rehearsal-7-testing and has no tags of the other mode"
 	has_line "✔ both images are labelled $LABEL=practice"
+	has_line "✔ copied $STAGING_REPO@$DIGEST to $SANDBOX@$DIGEST, with no tag"
 	has_line "✔ platforms: linux/amd64 linux/arm64"
-	has_line "✔ published $SANDBOX@$DIGEST as rehearsal-7 rehearsal-7-linux-amd64 rehearsal-7-linux-arm64"
-	expect_eq "$(cat "$GITHUB_OUTPUT")" "publicRepo=$SANDBOX"
+	expect_eq "$(cat "$GITHUB_OUTPUT")" ""
 	expect_clean
 	# Each aws call runs with the right role's credentials. The mode check comes after the staging login it
-	# needs and before the first public write; each tag is re-checked right before its write and read back after,
-	# anonymously, by the same address the copy writes to.
+	# needs; the first tag is read (anonymously) before the one public write, a copy by digest to the same digest.
+	# The public image's platforms are checked last, before the sign step.
 	expect_eq "$(order_summary)" "aws ecr get-login-password key=AKIAPULLMARKER
 crane login $STAGING_REGISTRY
 aws ecr-public get-login-password key=AKIAPUBLISHMARKER
@@ -495,37 +496,104 @@ aws ecr describe-images imageDigest=$DIGEST key=AKIAPULLMARKER
 crane config $STAGING_REPO@$DIGEST
 crane config $STAGING_REPO@$DIGEST
 crane digest $SANDBOX:rehearsal-7
-crane copy $SANDBOX:rehearsal-7
-crane digest $SANDBOX:rehearsal-7
-crane digest $SANDBOX:rehearsal-7-linux-amd64
-crane copy $SANDBOX:rehearsal-7-linux-amd64
-crane digest $SANDBOX:rehearsal-7-linux-amd64
-crane digest $SANDBOX:rehearsal-7-linux-arm64
-crane copy $SANDBOX:rehearsal-7-linux-arm64
-crane digest $SANDBOX:rehearsal-7-linux-arm64
+crane copy $SANDBOX@$DIGEST
 crane manifest $SANDBOX@$DIGEST"
+	expect_eq "$(grep '^copy ' "$FAKE_DIR/crane.calls")" "copy $STAGING_REPO@$DIGEST $SANDBOX@$DIGEST"
 	expect_reads_anonymous
 }
 
-@test "copy: a real run copies the X.Y.Z tags to the production repo" {
+@test "copy: a real run copies the build digest to the production repo with no tag" {
 	real_run
 	good_routes
-	publish copy-version-tags
+	publish copy-image
 	expect_status 0
 	has_line "✔ target $PROD (real run, the production repo)"
 	has_line "✔ $STAGING_REPO@$DIGEST carries 3.1.5-testing and has no tags of the other mode"
 	has_line "✔ both images are labelled $LABEL=real"
-	has_line "✔ published $PROD@$DIGEST as 3.1.5 3.1.5-linux-amd64 3.1.5-linux-arm64"
-	expect_eq "$(grep '^copy ' "$FAKE_DIR/crane.calls")" "copy $STAGING_REPO@$DIGEST $PROD:3.1.5
-copy $STAGING_REPO@$DIGEST $PROD:3.1.5-linux-amd64
-copy $STAGING_REPO@$DIGEST $PROD:3.1.5-linux-arm64"
-	expect_eq "$(grep '^manifest ' "$FAKE_DIR/crane.calls")" "manifest $PROD@$DIGEST"
+	expect_eq "$(grep '^copy ' "$FAKE_DIR/crane.calls")" "copy $STAGING_REPO@$DIGEST $PROD@$DIGEST"
+	expect_eq "$(crane_writes)" "copy"
+	expect_clean
+}
+
+@test "copy: a re-run whose first tag is already on the build digest copies nothing" {
+	good_routes
+	tag_route rehearsal-7 ours
+	publish copy-image
+	expect_status 0
+	has_line "✔ rehearsal-7 already points at $DIGEST, so the image is already in $SANDBOX"
+	# The platforms are still checked before the sign step.
 	has_line "✔ platforms: linux/amd64 linux/arm64"
+	expect_eq "$(grep '^manifest ' "$FAKE_DIR/crane.calls")" "manifest $SANDBOX@$DIGEST"
+	expect_eq "$(crane_writes)" ""
+	expect_eq "$(reads_of rehearsal-7-linux-amd64)" 0
+	expect_clean
+}
+
+@test "copy: a first tag on another digest stops the run before the copy" {
+	good_routes
+	tag_route rehearsal-7 foreign
+	publish copy-image
+	expect_status 1
+	has_line "✘ rehearsal-7 now points at $OTHER_DIGEST, not $DIGEST; stopping"
+	expect_eq "$(crane_writes)" ""
+	expect_clean
+}
+
+@test "copy: a failed crane copy stops the run with crane's output" {
+	good_routes
+	printf 'PUT https://public.ecr.aws/v2/x/manifests/sha256:abc: DENIED\n' >"$FAKE_DIR/crane/denied.err"
+	echo 1 >"$FAKE_DIR/crane/denied.exit"
+	crane_route copy denied
+	publish copy-image
+	expect_status 1
+	has_line "✘ could not copy $STAGING_REPO@$DIGEST to $SANDBOX@$DIGEST (crane exit 1)"
+	has_line "  PUT https://public.ecr.aws/v2/x/manifests/sha256:abc: DENIED"
+	expect_clean
+}
+
+# --- write-version-tags ------------------------------------------------------------------------------------------
+
+@test "tags: a fresh practice run points all three tags at the build digest in order" {
+	good_routes
+	unset STAGING_PULL_ACCESS_KEY_ID STAGING_PULL_SECRET_ACCESS_KEY STAGING_PULL_SESSION_TOKEN IMAGE_REPO
+	publish write-version-tags
+	expect_status 0
+	has_line "✔ published $SANDBOX@$DIGEST as rehearsal-7 rehearsal-7-linux-amd64 rehearsal-7-linux-arm64"
+	expect_eq "$(cat "$GITHUB_OUTPUT")" "publicRepo=$SANDBOX"
+	expect_clean
+	# Only the publish role logs in. Each tag is re-checked right before its write and read back after,
+	# anonymously, by the same address the tag write uses.
+	expect_eq "$(order_summary)" "aws ecr-public get-login-password key=AKIAPUBLISHMARKER
+crane login public.ecr.aws
+crane digest $SANDBOX:rehearsal-7
+crane tag rehearsal-7
+crane digest $SANDBOX:rehearsal-7
+crane digest $SANDBOX:rehearsal-7-linux-amd64
+crane tag rehearsal-7-linux-amd64
+crane digest $SANDBOX:rehearsal-7-linux-amd64
+crane digest $SANDBOX:rehearsal-7-linux-arm64
+crane tag rehearsal-7-linux-arm64
+crane digest $SANDBOX:rehearsal-7-linux-arm64"
+	expect_eq "$(grep '^tag ' "$FAKE_DIR/crane.calls" | head -1)" "tag $SANDBOX@$DIGEST rehearsal-7"
+	expect_reads_anonymous
+}
+
+@test "tags: a real run points the X.Y.Z tags at the build digest in the production repo" {
+	real_run
+	good_routes
+	publish write-version-tags
+	expect_status 0
+	has_line "✔ target $PROD (real run, the production repo)"
+	has_line "✔ published $PROD@$DIGEST as 3.1.5 3.1.5-linux-amd64 3.1.5-linux-arm64"
+	expect_eq "$(grep '^tag ' "$FAKE_DIR/crane.calls")" "tag $PROD@$DIGEST 3.1.5
+tag $PROD@$DIGEST 3.1.5-linux-amd64
+tag $PROD@$DIGEST 3.1.5-linux-arm64"
+	expect_eq "$(grep -c '^manifest ' "$FAKE_DIR/crane.calls" || true)" 0
 	expect_eq "$(cat "$GITHUB_OUTPUT")" "publicRepo=$PROD"
 	expect_clean
 }
 
-@test "copy: every mix of absent and already-published tags writes only the absent ones (re-runs)" {
+@test "tags: every mix of absent and already-published tags writes only the absent ones (re-runs)" {
 	local states state tag expected i
 	for states in "absent absent absent" "ours absent absent" "absent ours absent" "absent absent ours" \
 		"ours ours absent" "ours absent ours" "absent ours ours" "ours ours ours"; do
@@ -538,10 +606,10 @@ copy $STAGING_REPO@$DIGEST $PROD:3.1.5-linux-arm64"
 			if [[ "$state" == ours ]]; then
 				tag_route "$tag" ours
 			else
-				expected="$expected${expected:+$'\n'}copy $tag"
+				expected="$expected${expected:+$'\n'}tag $tag"
 			fi
 		done
-		publish copy-version-tags
+		publish write-version-tags
 		expect_status 0
 		expect_eq "$(crane_writes)" "$expected"
 		expect_eq "$(cat "$GITHUB_OUTPUT")" "publicRepo=$SANDBOX"
@@ -549,75 +617,107 @@ copy $STAGING_REPO@$DIGEST $PROD:3.1.5-linux-arm64"
 	done
 }
 
-@test "copy: a tag on another digest at its re-check stops the run before that write" {
+@test "tags: a tag on another digest at its re-check stops the run before that write" {
 	good_routes
 	tag_route rehearsal-7-linux-amd64 foreign
-	publish copy-version-tags
+	publish write-version-tags
 	expect_status 1
 	has_line "✘ rehearsal-7-linux-amd64 now points at $OTHER_DIGEST, not $DIGEST; stopping"
-	expect_eq "$(crane_writes)" "copy rehearsal-7"
+	expect_eq "$(crane_writes)" "tag rehearsal-7"
 	expect_eq "$(reads_of rehearsal-7-linux-arm64)" 0
 	expect_eq "$(cat "$GITHUB_OUTPUT")" ""
 	expect_clean
 }
 
-@test "copy: a foreign digest on read-back aborts at once, with no retry and no further write" {
+@test "tags: a foreign digest on read-back aborts at once, with no retry and no further write" {
 	good_routes
 	tag_route rehearsal-7 absent,foreign,ours
-	publish copy-version-tags
+	publish write-version-tags
 	expect_status 1
 	has_line "✘ after the write, rehearsal-7 points at $OTHER_DIGEST, not $DIGEST; stopping"
 	expect_eq "$(reads_of rehearsal-7)" 2
-	expect_eq "$(crane_writes)" "copy rehearsal-7"
+	expect_eq "$(crane_writes)" "tag rehearsal-7"
 	expect_eq "$(cat "$GITHUB_OUTPUT")" ""
 	expect_clean
 }
 
-@test "copy: a tag that never reads back as the digest fails closed after 6 reads" {
+@test "tags: a tag that never reads back as the digest fails closed after 6 reads" {
 	good_routes
 	tag_route rehearsal-7 absent
-	publish copy-version-tags
+	publish write-version-tags
 	expect_status 1
 	has_line "✘ after 6 reads, rehearsal-7 still reads as absent, not $DIGEST"
 	expect_eq "$(reads_of rehearsal-7)" 7
-	expect_eq "$(crane_writes)" "copy rehearsal-7"
+	expect_eq "$(crane_writes)" "tag rehearsal-7"
 	expect_clean
 }
 
-@test "copy: a failed crane copy stops the run, with no read-back and no further write" {
+@test "tags: a failed crane tag stops the run, with no read-back and no further write" {
 	good_routes
 	printf 'PUT https://public.ecr.aws/v2/x/manifests/rehearsal-7-linux-amd64: DENIED\n' >"$FAKE_DIR/crane/denied.err"
 	echo 1 >"$FAKE_DIR/crane/denied.exit"
-	crane_route copy:rehearsal-7-linux-amd64 denied
-	publish copy-version-tags
+	crane_route tag:rehearsal-7-linux-amd64 denied
+	publish write-version-tags
 	expect_status 1
-	has_line "✘ could not copy $STAGING_REPO@$DIGEST to $SANDBOX:rehearsal-7-linux-amd64 (crane exit 1)"
+	has_line "✘ could not point rehearsal-7-linux-amd64 at $SANDBOX@$DIGEST (crane exit 1)"
 	has_line "  PUT https://public.ecr.aws/v2/x/manifests/rehearsal-7-linux-amd64: DENIED"
-	expect_eq "$(crane_writes)" "copy rehearsal-7
-copy rehearsal-7-linux-amd64"
+	expect_eq "$(crane_writes)" "tag rehearsal-7
+tag rehearsal-7-linux-amd64"
 	expect_eq "$(reads_of rehearsal-7-linux-amd64)" 1
 	expect_eq "$(reads_of rehearsal-7-linux-arm64)" 0
 	expect_eq "$(cat "$GITHUB_OUTPUT")" ""
 	expect_clean
 }
 
-# An index with amd64 and arm64 passes the label check, so only the last look can catch its extra entries.
-@test "copy: a published index with more than the two platforms fails after the writes" {
-	local index="$BATS_TEST_TMPDIR/index.json"
+# An index with amd64 and arm64 passes the label check, so only this look can catch its extra entries. The image is
+# already public by digest by then, but the step fails before the sign step, so it gets no signature and no tag.
+@test "copy: a public index with more than the two platforms fails after the copy, before the sign step" {
+	local index="$BATS_TEST_TMPDIR/index.json" rerun
 	# The recorded index, with its 2 attestation entries unmarked, so they count as 2 more platforms.
 	jq -c 'del(.manifests[].annotations)' "$FIXTURES/index-public-3.1.4.json" | tr -d '\n' >"$index"
-	export DIGEST="sha256:$(digest_of "$index")"
+	# A fresh run, then a re-run whose first tag is already on the digest: both check it.
+	for rerun in false true; do
+		setup
+		export DIGEST="sha256:$(digest_of "$index")"
+		good_routes
+		cp "$index" "$FAKE_DIR/crane/manifest.out"
+		if [[ "$rerun" == true ]]; then
+			tag_route rehearsal-7 ours
+		fi
+		publish copy-image
+		expect_status 1
+		has_line "✘ expected exactly linux/amd64 and linux/arm64, found: linux/amd64 linux/arm64 unknown/unknown unknown/unknown"
+		if [[ "$rerun" == true ]]; then
+			expect_eq "$(crane_writes)" ""
+		else
+			expect_eq "$(crane_writes)" "copy"
+		fi
+		expect_eq "$(tail -1 "$FAKE_DIR/crane.calls")" "manifest $SANDBOX@$DIGEST"
+		expect_eq "$(cat "$GITHUB_OUTPUT")" ""
+		expect_clean
+	done
+}
+
+@test "tags: a failed publish login fails before any read or write, and DOCKER_CONFIG is removed" {
 	good_routes
-	cp "$index" "$FAKE_DIR/crane/manifest.out"
-	publish copy-version-tags
+	aws_error no-password AccessDeniedException GetAuthorizationToken "User is not authorized"
+	aws_route public:get-login-password no-password
+	publish write-version-tags
 	expect_status 1
-	has_line "✘ expected exactly linux/amd64 and linux/arm64, found: linux/amd64 linux/arm64 unknown/unknown unknown/unknown"
-	expect_eq "$(crane_writes)" "copy rehearsal-7
-copy rehearsal-7-linux-amd64
-copy rehearsal-7-linux-arm64"
-	expect_eq "$(cat "$GITHUB_OUTPUT")" ""
+	has_line "✘ could not log in to public.ecr.aws (exit 254)"
+	expect_eq "$(crane_writes)" ""
+	expect_no_public_reads
 	expect_clean
 }
+
+@test "tags: no credential or password reaches the output" {
+	good_routes
+	publish write-version-tags
+	expect_status 0
+	lacks_text MARKER
+}
+
+# --- copy-image: the source checks -------------------------------------------------------------------------------
 
 # An index without arm64 fails earlier: crane finds no arm64 image to read the label from. The error is crane
 # v0.22.1's, from `crane config --platform linux/arm64` on an amd64-only index.
@@ -631,7 +731,7 @@ copy rehearsal-7-linux-arm64"
 		>"$FAKE_DIR/crane/no-arm64.err"
 	echo 1 >"$FAKE_DIR/crane/no-arm64.exit"
 	crane_route config:linux/arm64 no-arm64
-	publish copy-version-tags
+	publish copy-image
 	expect_status 1
 	has_line "✘ could not read the linux/arm64 image config of $ref (crane exit 1)"
 	has_line "  Error: fetching config: reading image \"$ref\": no child with platform linux/arm64 in index $ref"
@@ -648,7 +748,7 @@ copy rehearsal-7-linux-arm64"
 		good_routes
 		# shellcheck disable=SC2086 # split into one argument per tag on purpose
 		staging_tags $tags
-		publish copy-version-tags
+		publish copy-image
 		expect_status 1
 		has_line "  $STAGING_REPO@$DIGEST doesn't carry rehearsal-7-testing (tags: ${tags:+$tags })"
 		has_line "✘ $STAGING_REPO@$DIGEST doesn't carry rehearsal-7-testing and nothing is published yet; publish from the run whose build carries it"
@@ -663,7 +763,7 @@ copy rehearsal-7-linux-arm64"
 	real_run
 	good_routes
 	staging_untagged
-	publish copy-version-tags
+	publish copy-image
 	expect_status 1
 	has_line "  $STAGING_REPO@$DIGEST doesn't carry 3.1.5-testing (tags: )"
 	has_line "✘ $STAGING_REPO@$DIGEST doesn't carry 3.1.5-testing and nothing is published yet; publish from the run whose build carries it"
@@ -688,7 +788,7 @@ copy rehearsal-7-linux-arm64"
 				tag_route "$tag" ours
 			fi
 		done
-		publish copy-version-tags
+		publish copy-image
 		expect_status 1
 		has_line "✘ $STAGING_REPO@$DIGEST doesn't carry 3.1.5-testing and nothing is published yet; publish from the run whose build carries it"
 		expect_eq "$(crane_writes)" ""
@@ -697,32 +797,20 @@ copy rehearsal-7-linux-arm64"
 	done
 }
 
-@test "copy: a re-run that already published its first tag finishes even after a later build moved -testing" {
-	local states state tag expected i
-	# Tags are written in order, so a run that published before has its first tag on DIGEST.
-	for states in "ours absent absent" "ours ours absent" "ours ours ours"; do
-		setup
-		real_run
-		good_routes
-		staging_untagged
-		expected="" i=0
-		for state in $states; do
-			i=$((i + 1))
-			tag=$(tags | cut -d' ' -f"$i")
-			if [[ "$state" == ours ]]; then
-				tag_route "$tag" ours
-			else
-				expected="$expected${expected:+$'\n'}copy $tag"
-			fi
-		done
-		publish copy-version-tags
-		expect_status 0
-		has_line "  $STAGING_REPO@$DIGEST doesn't carry 3.1.5-testing (tags: )"
-		has_line "✔ 3.1.5 was already public on $DIGEST, so this run finished without its -testing tag"
-		expect_eq "$(crane_writes)" "$expected"
-		expect_eq "$(cat "$GITHUB_OUTPUT")" "publicRepo=$PROD"
-		expect_clean
-	done
+@test "copy: a re-run that already published its first tag goes on even after a later build moved -testing" {
+	# Tags are written in order, after the copy and the signing, so a run that published before has its first tag
+	# on DIGEST. write-version-tags then writes whichever tags are still missing.
+	real_run
+	good_routes
+	staging_untagged
+	tag_route 3.1.5 ours
+	publish copy-image
+	expect_status 0
+	has_line "  $STAGING_REPO@$DIGEST doesn't carry 3.1.5-testing (tags: )"
+	has_line "✔ 3.1.5 is already public on $DIGEST, so this run finishes without its -testing tag"
+	has_line "✔ 3.1.5 already points at $DIGEST, so the image is already in $PROD"
+	expect_eq "$(crane_writes)" ""
+	expect_clean
 }
 
 @test "copy: a practice run refuses a digest with a release tag, before any public write" {
@@ -731,7 +819,7 @@ copy rehearsal-7-linux-arm64"
 		setup
 		good_routes
 		staging_tags rehearsal-7-testing "$tag"
-		publish copy-version-tags
+		publish copy-image
 		expect_status 1
 		has_line "✘ practice run, but $STAGING_REPO@$DIGEST has the release tag $tag"
 		expect_eq "$(crane_writes)" ""
@@ -747,7 +835,7 @@ copy rehearsal-7-linux-arm64"
 		real_run
 		good_routes
 		staging_tags 3.1.5-testing "$tag"
-		publish copy-version-tags
+		publish copy-image
 		expect_status 1
 		has_line "✘ real run, but $STAGING_REPO@$DIGEST has the practice tag $tag"
 		expect_eq "$(crane_writes)" ""
@@ -762,7 +850,7 @@ copy rehearsal-7-linux-arm64"
 		setup
 		good_routes
 		crane_config "$label"
-		publish copy-version-tags
+		publish copy-image
 		expect_status 1
 		has_text "✘ practice run, but the linux/amd64 image's $LABEL label is"
 		expect_eq "$(crane_writes)" ""
@@ -775,7 +863,7 @@ copy rehearsal-7-linux-arm64"
 		setup
 		good_routes
 		crane_config practice "$label"
-		publish copy-version-tags
+		publish copy-image
 		expect_status 1
 		has_line "✘ practice run, but the linux/arm64 image's $LABEL label is $(printf '%q' "$label")"
 		expect_eq "$(crane_writes)" ""
@@ -787,7 +875,7 @@ copy rehearsal-7-linux-arm64"
 	real_run
 	good_routes
 	crane_config real practice
-	publish copy-version-tags
+	publish copy-image
 	expect_status 1
 	has_line "✘ real run, but the linux/arm64 image's $LABEL label is practice"
 	expect_eq "$(crane_writes)" ""
@@ -798,7 +886,7 @@ copy rehearsal-7-linux-arm64"
 @test "copy: a pull role outside the staging repo's account is refused before any call" {
 	good_routes
 	export STAGING_PULL_ROLE_ARN=arn:aws:iam::$PUBLISH_ACCOUNT:role/ExamplePullRole
-	publish copy-version-tags
+	publish copy-image
 	expect_status 1
 	has_line "✘ the pull role and the staging repo are in different accounts"
 	lacks_text "$PUBLISH_ACCOUNT"
@@ -808,7 +896,7 @@ copy rehearsal-7-linux-arm64"
 
 @test "copy: no credential or password reaches the output" {
 	good_routes
-	publish copy-version-tags
+	publish copy-image
 	expect_status 0
 	lacks_text MARKER
 }
@@ -820,7 +908,7 @@ copy rehearsal-7-linux-arm64"
 			setup
 			good_routes
 			export "$name=$value"
-			publish copy-version-tags
+			publish copy-image
 			expect_status 1
 			lacks_text MARKER
 			expect_eq "$(count_lines "$FAKE_DIR/order.log")" 0
@@ -841,7 +929,7 @@ copy rehearsal-7-linux-arm64"
 		if [[ "$key" == get-login-password ]]; then
 			registry=$STAGING_REGISTRY
 		fi
-		publish copy-version-tags
+		publish copy-image
 		expect_status 1
 		has_line "✘ could not log in to $registry (exit 254)"
 		has_text "An error occurred (AccessDeniedException) when calling the GetAuthorizationToken operation"
@@ -857,7 +945,7 @@ copy rehearsal-7-linux-arm64"
 	echo "Error: made-up failure saving the config file" >"$FAKE_DIR/crane/bad-login.err"
 	echo 1 >"$FAKE_DIR/crane/bad-login.exit"
 	crane_route login:public.ecr.aws bad-login
-	publish copy-version-tags
+	publish copy-image
 	expect_status 1
 	has_line "✘ could not log in to public.ecr.aws (exit 1)"
 	has_line "  Error: made-up failure saving the config file"
@@ -1141,8 +1229,8 @@ expected_writes() {
 @test "an unknown command is a usage error that lists only the publish commands" {
 	publish verify
 	expect_status 2
-	expect_eq "$output" "usage: $SCRIPT no-env-credentials | role-accounts | precheck-version-tags | copy-version-tags
-       $SCRIPT check-fresh | copy-alias-tags"
+	expect_eq "$output" "usage: $SCRIPT no-env-credentials | role-accounts | precheck-version-tags | copy-image
+       $SCRIPT write-version-tags | check-fresh | copy-alias-tags"
 	publish
 	expect_status 2
 }
