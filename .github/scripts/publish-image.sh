@@ -368,7 +368,7 @@ cmd_role_accounts() {
 		echo "publishAccountId=$publish_account"
 		echo "pullAccountId=$role_account"
 	} >>"$GITHUB_OUTPUT"
-	ok "publish role in account $publish_account, pull role in account $role_account"
+	ok "read the publish and pull role accounts"
 }
 
 cmd_precheck_version_tags() {
@@ -410,7 +410,7 @@ cmd_copy_version_tags() {
 	parse_role_arn STAGING_PULL_ROLE_ARN
 	pull_account=$role_account
 	if [[ "$pull_account" != "$staging_account" ]]; then
-		fail "the pull role is in account $pull_account, but the staging repo is in $staging_account"
+		fail "the pull role and the staging repo are in different accounts"
 	fi
 	require RUNNER_TEMP GITHUB_OUTPUT
 	# read_back scales its pause by this, so it must be a whole number.

@@ -259,7 +259,9 @@ expect_clean() {
 	expect_status 0
 	expect_eq "$(cat "$GITHUB_OUTPUT")" "publishAccountId=$PUBLISH_ACCOUNT
 pullAccountId=$STAGING_ACCOUNT"
-	has_line "✔ publish role in account $PUBLISH_ACCOUNT, pull role in account $STAGING_ACCOUNT"
+	has_line "✔ read the publish and pull role accounts"
+	lacks_text "$PUBLISH_ACCOUNT"
+	lacks_text "$STAGING_ACCOUNT"
 	expect_eq "$(count_lines "$FAKE_DIR/order.log")" 0
 }
 
@@ -784,7 +786,9 @@ copy rehearsal-7-linux-arm64"
 	export STAGING_PULL_ROLE_ARN=arn:aws:iam::$PUBLISH_ACCOUNT:role/ExamplePullRole
 	publish copy-version-tags
 	expect_status 1
-	has_line "✘ the pull role is in account $PUBLISH_ACCOUNT, but the staging repo is in $STAGING_ACCOUNT"
+	has_line "✘ the pull role and the staging repo are in different accounts"
+	lacks_text "$PUBLISH_ACCOUNT"
+	lacks_text "$STAGING_ACCOUNT"
 	expect_eq "$(count_lines "$FAKE_DIR/order.log")" 0
 }
 
