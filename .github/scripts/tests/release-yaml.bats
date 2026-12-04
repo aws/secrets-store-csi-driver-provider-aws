@@ -565,6 +565,8 @@ Check no newer release is published, Point the alias tags at the tested image, R
 	local job=publish-alias-tags creds="Get AWS credentials" fresh="Check no newer release is published"
 	local alias="Point the alias tags at the tested image" cleanup="Remove any registry logins left behind"
 	expect_eq "$(yq_step $job "$creds" '.with["role-to-assume"]')" '${{ vars.PUBLISH_ROLE_ARN }}'
+	expect_eq "$(yq_step $job "$creds" '.with["role-session-name"]')" \
+		'ascp-publish-${{ github.run_id }}-${{ github.run_attempt }}'
 	expect_eq "$(yq_step $job "$creds" '.with["allowed-account-ids"]')" '${{ steps.accounts.outputs.publishAccountId }}'
 	expect_eq "$(yq_step $job "$creds" '.with["output-credentials"]')" true
 	expect_eq "$(yq_step $job "$creds" '.with["output-env-credentials"]')" false

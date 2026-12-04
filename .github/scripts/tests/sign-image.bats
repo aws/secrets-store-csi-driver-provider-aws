@@ -250,6 +250,17 @@ verify login=yes"
 	expect_clean
 }
 
+@test "sign: a SIGN_RETRY_SCALE with a leading zero is refused before any call (bash would read 08 as octal)" {
+	local scale
+	for scale in 08 00 1x; do
+		SIGN_RETRY_SCALE=$scale sign sign
+		expect_status 1
+		has_line "✘ SIGN_RETRY_SCALE must be a whole number"
+	done
+	expect_eq "$(count_lines "$FAKE_DIR/order.log")" 0
+	expect_clean
+}
+
 # --- verify ------------------------------------------------------------------------------------------------------
 
 @test "verify: checks the signature with no credentials and no saved login" {
