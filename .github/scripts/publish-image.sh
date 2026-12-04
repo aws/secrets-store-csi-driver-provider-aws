@@ -98,6 +98,9 @@ trap 'cleanup; exit 143' TERM
 # The deadline counts from the start of the script, writes included, not per read; if it runs out partway, a re-run
 # of the job is safe.
 make_work_dir() {
+	if ! command -v crane >/dev/null 2>&1; then
+		fail "crane is not installed (it reads and writes the public tags)"
+	fi
 	work_dir=$(mktemp -d "${TMPDIR:-/tmp}/publish-image.XXXXXX") || fail "could not create a temp directory"
 	REGISTRY_WORK_DIR=$work_dir
 	REGISTRY_DEADLINE=${REGISTRY_DEADLINE:-600}

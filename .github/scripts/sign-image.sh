@@ -139,7 +139,7 @@ private_docker_config() {
 }
 
 check_retry_scale() {
-	if [[ ! "${SIGN_RETRY_SCALE:-1}" =~ ^[0-9]+$ ]]; then
+	if [[ ! "${SIGN_RETRY_SCALE:-1}" =~ $REGISTRY_WHOLE_NUMBER_RE ]]; then
 		fail "SIGN_RETRY_SCALE must be a whole number"
 	fi
 }

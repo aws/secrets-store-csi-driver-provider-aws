@@ -284,6 +284,20 @@ y" " arn:aws:iam::$PUBLISH_ACCOUNT:role/x"; do
 
 # --- precheck-version-tags ---------------------------------------------------------------------------------------
 
+@test "precheck: no crane fails at once, before any read" {
+	local tool path_dir="$BATS_TEST_TMPDIR/no-crane-bin"
+	mkdir -p "$path_dir"
+	# Only the tools the script runs before the check, so no crane is found on any machine. The exact error line is
+	# checked, so a tool missing from this list can't make the test pass by accident.
+	for tool in bash dirname; do
+		ln -s "$(command -v "$tool")" "$path_dir/$tool"
+	done
+	PATH=$path_dir publish precheck-version-tags
+	expect_status 1
+	has_line "✘ crane is not installed (it reads and writes the public tags)"
+	expect_no_public_reads
+}
+
 @test "precheck: every tag free passes, after reading all three anonymously by web address, with no AWS call" {
 	local tag
 	public_replies
