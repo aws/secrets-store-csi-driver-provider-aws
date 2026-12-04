@@ -13,7 +13,7 @@
 #                                                                  $FAKE_DIR/crane-login.<registry>; adds an entry to
 #                                                                  $DOCKER_CONFIG/config.json
 #   crane config --platform linux/<amd64|arm64> <staging repo>@<digest>
-#   crane copy <staging repo>@<digest> public.ecr.aws/<a>/<b>:<tag>
+#   crane copy <staging repo>@<digest> public.ecr.aws/<a>/<b>@<the same digest>
 #   crane manifest public.ecr.aws/<a>/<b>@<digest>
 #   crane tag public.ecr.aws/<a>/<b>@<digest> <tag>
 # with <registry> public.ecr.aws or <account>.dkr.ecr.<region>.amazonaws.com, and <staging repo> <registry>/ascp.
@@ -30,7 +30,7 @@
 #
 # $FAKE_DIR/crane.routes has one line per request: "<key> <reply>[,<reply>...]". The Nth call with a key gets the
 # Nth reply (the last one repeats). Keys: login:<registry> (optional; no route means success),
-# config:linux/<arch>, copy:<tag>, manifest, tag:<tag> (publish-image.sh's calls); ls, digest:<tag>,
+# config:linux/<arch>, copy, manifest, tag:<tag> (publish-image.sh's calls); ls, digest:<tag>,
 # manifest:<tag or digest>, config:<digest> (the anonymous reads). A reply is $FAKE_DIR/crane/<reply>.out (stdout,
 # byte for byte), plus <reply>.err and <reply>.exit for a failure. The reply "signal:TERM" sends SIGTERM to the
 # calling script and exits 143, as if the job had been cancelled during that call. Messages are made up, not recorded.
@@ -106,8 +106,10 @@ case "${1:-} ${2:-}" in
 	;;
 copy\ *)
 	need_anonymous false "$@"
-	[[ $# -eq 3 && "$2" =~ $STAGING_RE && "$3" =~ $PUBLIC_TAG_RE ]] || violation "unexpected copy arguments: $*"
-	key="copy:${3##*:}"
+	# By digest only, to the same digest: the copy writes no tag.
+	[[ $# -eq 3 && "$2" =~ $STAGING_RE && "$3" =~ $PUBLIC_DIGEST_RE && "${2##*@}" == "${3##*@}" ]] ||
+		violation "unexpected copy arguments: $*"
+	key="copy"
 	;;
 ls\ *)
 	need_anonymous true "$@"

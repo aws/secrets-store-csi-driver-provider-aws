@@ -190,14 +190,19 @@ YAML
 	expect_eq "$(count_matching "$block" '^    runs-on: ubuntu-24\.04$')" 1
 	expect_eq "$(count_matching "$block" '^    timeout-minutes: 30$')" 1
 	expect_eq "$(count_matching "$block" '^    outputs:$')" 1
-	expect_eq "$(count_matching "$block" '^      publicRepo: \$\{\{ steps\.copy\.outputs\.publicRepo \}\}$')" 1
+	expect_eq "$(yq_job publish-version-tags '.outputs | to_entries | map(.key + ": " + .value) | join(", ")')" \
+		'publicRepo: ${{ steps.write.outputs.publicRepo }}'
+	expect_eq "$(yq_step publish-version-tags "Point the version tags at the signed image" '.id')" write
 }
 
-@test "publish-version-tags: the pre-check runs before the copy, and both after the credential checks" {
-	local job=publish-version-tags block
+@test "publish-version-tags: pre-check, untagged copy, sign, then the version tags, all after the credential checks" {
+	local job=publish-version-tags block copy="Copy the tested image to the public repo, with no tag"
+	local write="Point the version tags at the signed image"
 	block=$(job_block "$RELEASE" $job)
+	# Every step, in order: the signing comes between the copy and the tag writes, so no version tag points at an
+	# unsigned image.
 	expect_eq "$(yq_job $job '[.steps[].name] | join(", ")')" \
-		"Harden Runner, Checkout, Work out the public tags, Check the role ARNs, Install crane, Install cosign, Get AWS credentials, Get the staging pull credentials, Check no AWS keys reached the job environment, Check the version tags are free, Copy the tested image to the version tags, Sign the tested image, Remove any registry logins left behind"
+		"Harden Runner, Checkout, Work out the public tags, Check the role ARNs, Install crane, Install cosign, Get AWS credentials, Get the staging pull credentials, Check no AWS keys reached the job environment, Check the version tags are free, $copy, Sign the tested image, $write, Remove any registry logins left behind"
 	# crane and cosign are installed before any AWS credentials exist, so those steps get none.
 	expect_eq "$(yq_step $job "Install crane" 'keys | join(" ")')" "name run"
 	expect_eq "$(yq_step $job "Install crane" '.run')" "bash .github/scripts/install-crane.sh"
@@ -205,12 +210,35 @@ YAML
 	expect_eq "$(yq_step $job "Install cosign" '.run')" "bash .github/scripts/sign-image.sh install-cosign"
 	expect_eq "$(yq_step $job "Check the version tags are free" '.run')" \
 		"bash .github/scripts/publish-image.sh precheck-version-tags"
-	expect_eq "$(yq_step $job "Copy the tested image to the version tags" '.run')" \
-		"bash .github/scripts/publish-image.sh copy-version-tags"
+	expect_eq "$(yq_step $job "$copy" '.run')" "bash .github/scripts/publish-image.sh copy-image"
 	expect_eq "$(yq_step $job "Sign the tested image" '.run')" "bash .github/scripts/sign-image.sh sign"
-	# No other step writes to the public repo (comment lines aside): the copy, and the signature next to it.
+	expect_eq "$(yq_step $job "$write" '.run')" "bash .github/scripts/publish-image.sh write-version-tags"
+	# The order alone keeps the tags after the signature (write-version-tags doesn't check it), so a failed step
+	# must stop the job: only the logins cleanup has an if (always()), no step or the job may continue on error,
+	# and the copy, sign and tag steps have no other keys.
+	expect_eq "$(yq_job $job '[.steps[] | select(has("if")) | .name + ": " + .if] | join(", ")')" \
+		"Remove any registry logins left behind: always()"
+	expect_eq "$(yq_job $job '[.steps[] | select(has("continue-on-error")) | .name] | length')" 0
+	expect_eq "$(yq_job $job 'has("continue-on-error")')" false
+	expect_eq "$(yq_step $job "$copy" 'keys | join(" ")')" "name run env"
+	expect_eq "$(yq_step $job "Sign the tested image" 'keys | join(" ")')" "name run env"
+	expect_eq "$(yq_step $job "$write" 'keys | join(" ")')" "name id run env"
+	# No other step writes to the public repo (comment lines aside): the copy, the signature next to it, the tags.
 	expect_eq "$(printf '%s\n' "$block" | grep -v '^ *#' |
-		grep -cE 'copy-version-tags|sign-image\.sh sign|cosign (sign|attest|attach|copy)|crane (copy|tag|push|mutate|append|delete)|docker (image )?push|ecr-public (put-image|batch-delete-image)' || true)" 2
+		grep -cE 'copy-image|write-version-tags|sign-image\.sh sign|cosign (sign|attest|attach|copy)|crane (copy|tag|push|mutate|append|delete)|docker (image )?push|ecr-public (put-image|batch-delete-image)' || true)" 3
+}
+
+@test "publish-version-tags: the tag step gets the publish role's keys and the version tags, and nothing from staging" {
+	local job=publish-version-tags write="Point the version tags at the signed image"
+	expect_eq "$(yq_step $job "$write" '.env | keys | join(" ")')" \
+		"AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN PUBLIC_REPO PRACTICE DIGEST VERSION_TAGS"
+	expect_eq "$(yq_step $job "$write" '.env.AWS_ACCESS_KEY_ID')" '${{ steps.aws.outputs.aws-access-key-id }}'
+	expect_eq "$(yq_step $job "$write" '.env.AWS_SECRET_ACCESS_KEY')" '${{ steps.aws.outputs.aws-secret-access-key }}'
+	expect_eq "$(yq_step $job "$write" '.env.AWS_SESSION_TOKEN')" '${{ steps.aws.outputs.aws-session-token }}'
+	expect_eq "$(yq_step $job "$write" '.env.PUBLIC_REPO')" '${{ vars.PUBLIC_REPO }}'
+	expect_eq "$(yq_step $job "$write" '.env.PRACTICE')" '${{ inputs.practice }}'
+	expect_eq "$(yq_step $job "$write" '.env.DIGEST')" '${{ needs.build.outputs.digest }}'
+	expect_eq "$(yq_step $job "$write" '.env.VERSION_TAGS')" '${{ steps.tags.outputs.versionTags }}'
 }
 
 @test "publish-version-tags: the sign step signs build's digest in vars.PUBLIC_REPO with the publish role's keys" {
@@ -248,17 +276,20 @@ YAML
 	expect_eq "$(count_matching "$step" '^          output-env-credentials: false$')" 1
 	expect_eq "$(count_matching "$step" 'role-chaining')" 0
 	expect_eq "$(count_matching "$block" 'steps\.pull\.outputs')" 3
-	step=$(step_block "$block" "Copy the tested image to the version tags")
-	expect_eq "$(count_matching "$step" '^          STAGING_PULL_ACCESS_KEY_ID: \$\{\{ steps\.pull\.outputs\.aws-access-key-id \}\}$')" 1
-	expect_eq "$(count_matching "$step" '^          STAGING_PULL_SECRET_ACCESS_KEY: \$\{\{ steps\.pull\.outputs\.aws-secret-access-key \}\}$')" 1
-	expect_eq "$(count_matching "$step" '^          STAGING_PULL_SESSION_TOKEN: \$\{\{ steps\.pull\.outputs\.aws-session-token \}\}$')" 1
+	step="Copy the tested image to the public repo, with no tag"
+	expect_eq "$(yq_step publish-version-tags "$step" '.env.STAGING_PULL_ACCESS_KEY_ID')" \
+		'${{ steps.pull.outputs.aws-access-key-id }}'
+	expect_eq "$(yq_step publish-version-tags "$step" '.env.STAGING_PULL_SECRET_ACCESS_KEY')" \
+		'${{ steps.pull.outputs.aws-secret-access-key }}'
+	expect_eq "$(yq_step publish-version-tags "$step" '.env.STAGING_PULL_SESSION_TOKEN')" \
+		'${{ steps.pull.outputs.aws-session-token }}'
 	# Nothing in the workflow chains roles.
 	expect_eq "$(grep -cE 'sts assume-role|role-chaining' "$RELEASE" || true)" 0
 }
 
-@test "publish-version-tags: both publish steps take the digest from build, and only the copy and sign steps get the publish keys" {
-	local job=publish-version-tags check="Check the version tags are free" copy="Copy the tested image to the version tags"
-	local sign="Sign the tested image"
+@test "publish-version-tags: the digest comes from build, and only the copy, sign and tag steps get the publish keys" {
+	local job=publish-version-tags check="Check the version tags are free"
+	local copy="Copy the tested image to the public repo, with no tag" sign="Sign the tested image"
 	expect_eq "$(yq_step $job "$check" '.env.DIGEST')" '${{ needs.build.outputs.digest }}'
 	expect_eq "$(yq_step $job "$copy" '.env.DIGEST')" '${{ needs.build.outputs.digest }}'
 	# The check step reads anonymously, so it gets these and nothing else.
@@ -271,8 +302,8 @@ YAML
 	expect_eq "$(yq_step $job "$sign" '.env.AWS_ACCESS_KEY_ID')" '${{ steps.aws.outputs.aws-access-key-id }}'
 	expect_eq "$(yq_step $job "$sign" '.env.AWS_SECRET_ACCESS_KEY')" '${{ steps.aws.outputs.aws-secret-access-key }}'
 	expect_eq "$(yq_step $job "$sign" '.env.AWS_SESSION_TOKEN')" '${{ steps.aws.outputs.aws-session-token }}'
-	# The copy and sign steps' 3 keys each are the only reads of the publish login in the job.
-	expect_eq "$(publish_key_reads $job)" 6
+	# The copy, sign and tag steps' 3 keys each are the only reads of the publish login in the job.
+	expect_eq "$(publish_key_reads $job)" 9
 }
 
 @test "release.yml: no job or step env gets the publish account" {

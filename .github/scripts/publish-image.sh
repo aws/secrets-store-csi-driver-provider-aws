@@ -6,10 +6,12 @@
 #                          only come from step outputs)
 #   role-accounts          checks both role ARNs and writes publishAccountId and pullAccountId to $GITHUB_OUTPUT
 #   precheck-version-tags  reads all the version tags before anything is written; fails if any is on another digest
-#   copy-version-tags      copies DIGEST from the staging repo to the public repo under the version tags, reading
-#                          each one back, then writes publicRepo to $GITHUB_OUTPUT. DIGEST must still carry this
-#                          run's -testing tag, unless its first version tag is already public on DIGEST (a re-run
-#                          finishing what it started)
+#   copy-image             copies DIGEST from the staging repo to the public repo by digest, with no tag. DIGEST
+#                          must still carry this run's -testing tag, unless its first version tag is already public
+#                          on DIGEST (a re-run finishing what it started; then nothing is copied). Then checks the
+#                          public image's platforms
+#   write-version-tags     run after the sign step: points the version tags at DIGEST, reading each one back, then
+#                          writes publicRepo to $GITHUB_OUTPUT
 #   check-fresh            fails if a release higher than VERSION is published; writes previousReleaseDigest, the
 #                          digest of the highest release below VERSION (real runs; empty in practice runs). A real
 #                          run also fails if VERSION isn't in the production repo's tag list, or if that release
@@ -17,20 +19,22 @@
 #   copy-alias-tags        points the alias tags at DIGEST in order, latest last, reading each one back and all of
 #                          them again at the end; writes previousDigests, the digests they pointed at before this run
 #
-# Inputs (environment). precheck-version-tags and copy-version-tags:
+# Inputs (environment). precheck-version-tags, copy-image and write-version-tags:
 #   PUBLIC_REPO            public.ecr.aws/<namespace>/<name>; the production repo exactly when PRACTICE is false
 #   PRACTICE               true or false
 #   DIGEST                 sha256:<64 hex>, the tested image index
 #   VERSION_TAGS           the three version tags from public-tags.sh
 #   crane on the PATH
-# copy-version-tags only:
+# copy-image and write-version-tags also:
 #   AWS_RETRY_MODE, AWS_MAX_ATTEMPTS   must be set; the AWS CLI does the retries
 #   AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN   the publish role's credentials, on the step's env:
+#   RUNNER_TEMP
+# copy-image only:
 #   IMAGE_REPO             <account>.dkr.ecr.<region>.amazonaws.com/ascp, the staging repo
 #   STAGING_PULL_ROLE_ARN  the read-only role in the staging account; must be in the staging repo's account
 #   STAGING_PULL_ACCESS_KEY_ID, STAGING_PULL_SECRET_ACCESS_KEY, STAGING_PULL_SESSION_TOKEN   that role's credentials,
 #                          from its own login, on the step's env:
-#   RUNNER_TEMP, GITHUB_OUTPUT
+# write-version-tags only: GITHUB_OUTPUT
 # role-accounts: PUBLISH_ROLE_ARN, STAGING_PULL_ROLE_ARN, GITHUB_OUTPUT
 # check-fresh: PUBLIC_REPO, PRACTICE, VERSION, GITHUB_OUTPUT, crane on the PATH
 # copy-alias-tags: PUBLIC_REPO, PRACTICE, DIGEST, AWS_RETRY_MODE, AWS_MAX_ATTEMPTS, the publish role's credentials;
@@ -38,11 +42,12 @@
 # REGISTRY_DEADLINE (registry-lib.sh): no public read starts after this many seconds of the script's run time
 # (default 600). Test-only setting: REGISTRY_RETRY_SCALE multiplies every retry and read-back pause (0 in tests).
 #
-# Every read of the public repo is an anonymous crane read by its web address (crane_read in registry-lib.sh), the
-# same address the writes use, so precheck-version-tags and check-fresh need no AWS credentials.
+# Every read of a public tag is an anonymous crane read by its web address (crane_read in registry-lib.sh), the
+# same address the writes use, so precheck-version-tags and check-fresh need no AWS credentials. copy-image's one
+# manifest read, by digest, runs under the publish login.
 #
 # Credentials: each role logs in on its own, and neither can assume the other. Both sets of keys come in on the
-# step's env:. copy-version-tags moves the pull role's keys into shell variables and unsets them: each aws call that
+# step's env:. copy-image moves the pull role's keys into shell variables and unsets them: each aws call that
 # needs them gets them on that one command, and no later command inherits them. crane's logins go to a temporary
 # DOCKER_CONFIG under RUNNER_TEMP, always removed on exit, never ~/.docker. Passwords reach crane on stdin only.
 #
@@ -295,9 +300,9 @@ run_crane() {
 
 # The source digest carries this run's mode, by two independent signals: no tag of the other mode in the staging
 # repo (as the staging steps check them), and the mode label of both images in the index. A digest with no tags
-# passes the first trivially, so only the label checks it; the copy loop takes such a digest only once its first
+# passes the first trivially, so only the label checks it; copy-image takes such a digest only once its first
 # version tag is already public on it.
-# It also looks for this run's -testing tag. Without it, testing_moved=1 rather than a failure here: the copy loop
+# It also looks for this run's -testing tag. Without it, testing_moved=1 rather than a failure here: copy-image
 # refuses the digest only if nothing is published yet (see there).
 check_source_mode() {
 	local rc=0 tag bad="" found=0 arch label expected
@@ -402,8 +407,11 @@ cmd_precheck_version_tags() {
 	ok "all version tags are free or already on $DIGEST"
 }
 
-cmd_copy_version_tags() {
-	local tag resuming=0
+# Copies DIGEST from the staging repo to the public repo by digest, with no tag: crane copy writes the index and
+# everything it lists under their digests, so no tag points at the image yet. The sign step signs it next, and
+# write-version-tags tags it after that. Only the step order in release.yml keeps the tags after the signature
+# (release-yaml.bats checks it); write-version-tags does not check the signature itself.
+cmd_copy_image() {
 	testing_moved=0
 	check_target || exit 1
 	require_retries
@@ -415,6 +423,53 @@ cmd_copy_version_tags() {
 	if [[ "$pull_account" != "$staging_account" ]]; then
 		fail "the pull role and the staging repo are in different accounts"
 	fi
+	require RUNNER_TEMP
+	make_work_dir
+
+	take_pull_credentials
+	crane_logins
+	# Before the public write, and after the staging login it needs.
+	check_source_mode
+
+	# The version tags are written in order, and only after the image is copied and signed, so a run that got that
+	# far before has its first tag on DIGEST: the image is already public, and that run may finish after a later
+	# build moved -testing. A run with nothing published must still carry it. This rests on one read of the first
+	# tag: if an earlier write landed but its read-back gave up, a quick re-run can still read it as absent and stop
+	# here. That fails safe; re-run again once the tag shows.
+	read_public_tag "${tag_list[0]}"
+	if [[ "$tag_digest" == "$DIGEST" ]]; then
+		if ((testing_moved == 1)); then
+			ok "${tag_list[0]} is already public on $DIGEST, so this run finishes without its -testing tag"
+		fi
+		ok "${tag_list[0]} already points at $DIGEST, so the image is already in $PUBLIC_REPO"
+	elif [[ -n "$tag_digest" ]]; then
+		fail "${tag_list[0]} now points at $tag_digest, not $DIGEST; stopping"
+	elif ((testing_moved == 1)); then
+		fail "$IMAGE_REPO@$DIGEST doesn't carry ${tag_list[0]}-testing and nothing is published yet;" \
+			"publish from the run whose build carries it"
+	else
+		run_crane "copy $IMAGE_REPO@$DIGEST to $PUBLIC_REPO@$DIGEST" copy "$IMAGE_REPO@$DIGEST" "$PUBLIC_REPO@$DIGEST"
+		ok "copied $IMAGE_REPO@$DIGEST to $PUBLIC_REPO@$DIGEST, with no tag"
+	fi
+
+	# A look at the public image before the sign step signs it (on a re-run too): the label check reads only the
+	# amd64 and arm64 images, so only this catches extra entries in the index. It does not retry: a read that
+	# doesn't match fails the run before any signature or tag. crane refuses a manifest fetched by digest whose
+	# bytes don't hash to that digest. An image that fails here stays in the public repo with no tag and no
+	# signature.
+	run_crane "read the manifest of $PUBLIC_REPO@$DIGEST" manifest "$PUBLIC_REPO@$DIGEST"
+	check_platforms "$work_dir/crane-out" "$PUBLIC_REPO@$DIGEST" || exit 1
+}
+
+# Points the version tags at DIGEST, which copy-image put in the public repo and checked, and the sign step signed.
+# Only the publish role logs in: the image is already in the public repo, so `crane tag` needs nothing from
+# staging.
+cmd_write_version_tags() {
+	local tag
+	check_target || exit 1
+	require_retries
+	require_digest
+	require_version_tags
 	require RUNNER_TEMP GITHUB_OUTPUT
 	# read_back scales its pause by this, so it must be a whole number.
 	if [[ ! "${REGISTRY_RETRY_SCALE:-1}" =~ $WHOLE_NUMBER_RE ]]; then
@@ -422,45 +477,23 @@ cmd_copy_version_tags() {
 	fi
 	make_work_dir
 
-	take_pull_credentials
-	crane_logins
-	# Before any public write, and after the staging login it needs.
-	check_source_mode
+	private_docker_config
+	public_login
 
 	for tag in "${tag_list[@]}"; do
 		# Re-checked right before the write: the pre-check ran in an earlier step.
 		read_public_tag "$tag"
 		if [[ "$tag_digest" == "$DIGEST" ]]; then
 			ok "$tag already points at $DIGEST"
-			resuming=1
 			continue
 		fi
 		if [[ -n "$tag_digest" ]]; then
 			fail "$tag now points at $tag_digest, not $DIGEST; stopping"
 		fi
-		# Tags are written in order, so a run that published before has its first tag on DIGEST. That run may finish
-		# after a later build moved -testing; a run with nothing published must still carry it. This rests on one read
-		# of the first tag: if an earlier write landed but its read-back gave up, a quick re-run can still read it as
-		# absent and stop here. That fails safe; re-run again once the tag shows.
-		if ((testing_moved == 1 && resuming == 0)); then
-			fail "$IMAGE_REPO@$DIGEST doesn't carry ${tag_list[0]}-testing and nothing is published yet;" \
-				"publish from the run whose build carries it"
-		fi
-		# Every tag is copied from the staging repo's image with `crane copy`, not `crane tag`.
-		run_crane "copy $IMAGE_REPO@$DIGEST to $PUBLIC_REPO:$tag" copy "$IMAGE_REPO@$DIGEST" "$PUBLIC_REPO:$tag"
+		run_crane "point $tag at $PUBLIC_REPO@$DIGEST" tag "$PUBLIC_REPO@$DIGEST" "$tag"
 		# Version tags were absent before this run, so absent is the only other value the read-back accepts.
 		read_back "$tag" "$DIGEST" null
 	done
-	if ((testing_moved == 1)); then
-		ok "${tag_list[0]} was already public on $DIGEST, so this run finished without its -testing tag"
-	fi
-
-	# A last look at what was published. It runs after the writes, so it reports a bad publish rather than
-	# preventing one, and it does not retry: a read that doesn't match fails the run safely, and a re-run skips every tag
-	# already on DIGEST and repeats only this read.
-	# crane refuses a manifest fetched by digest whose bytes don't hash to that digest.
-	run_crane "read the manifest of $PUBLIC_REPO@$DIGEST" manifest "$PUBLIC_REPO@$DIGEST"
-	check_platforms "$work_dir/crane-out" "$PUBLIC_REPO@$DIGEST" || exit 1
 
 	echo "publicRepo=$PUBLIC_REPO" >>"$GITHUB_OUTPUT"
 	ok "published $PUBLIC_REPO@$DIGEST as ${tag_list[*]}"
@@ -611,12 +644,13 @@ case "${1:-}" in
 no-env-credentials) cmd_no_env_credentials ;;
 role-accounts) cmd_role_accounts ;;
 precheck-version-tags) cmd_precheck_version_tags ;;
-copy-version-tags) cmd_copy_version_tags ;;
+copy-image) cmd_copy_image ;;
+write-version-tags) cmd_write_version_tags ;;
 check-fresh) cmd_check_fresh ;;
 copy-alias-tags) cmd_copy_alias_tags ;;
 *)
-	echo "usage: $0 no-env-credentials | role-accounts | precheck-version-tags | copy-version-tags" >&2
-	echo "       $0 check-fresh | copy-alias-tags" >&2
+	echo "usage: $0 no-env-credentials | role-accounts | precheck-version-tags | copy-image" >&2
+	echo "       $0 write-version-tags | check-fresh | copy-alias-tags" >&2
 	exit 2
 	;;
 esac
