@@ -19,20 +19,23 @@
 # release. Build labels already make that impossible; check-build also refuses a digest that carries a tag of the
 # other mode.
 #
+# The platform check (check_platforms), no-env-credentials, the input checks and the shared patterns come from
+# registry-lib.sh; publish-image.sh uses the same no-env-credentials and input checks.
+#
 # No credentials are written or printed. Bash 3.2 compatible: `set -e` is off inside functions called from `if`,
 # `||` or `&&`, so every command's exit status is tested by hand.
 
 set -euo pipefail
 
+# shellcheck source-path=SCRIPTDIR source=registry-lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/registry-lib.sh"
+
 readonly REPO_NAME=ascp
 readonly REPO_RE='^([0-9]{12})\.dkr\.ecr\.([a-z]{2}(-[a-z]+)+-[0-9])\.amazonaws\.com/ascp$'
-readonly VERSION_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
 readonly RELEASE_TAG_RE='^[0-9]+\.[0-9]+\.[0-9]+(-testing)?$'
-readonly DIGEST_RE='^sha256:[0-9a-f]{64}$'
 readonly BINARY=bin/secrets-store-csi-driver-provider-aws
 readonly MODULE=github.com/aws/secrets-store-csi-driver-provider-aws
 readonly INDEX_TYPES="application/vnd.oci.image.index.v1+json application/vnd.docker.distribution.manifest.list.v2+json"
-readonly AWS_TIMEOUTS="--cli-read-timeout 30 --cli-connect-timeout 10"
 
 ok() { echo "✔ $*"; }
 fail() {
@@ -53,15 +56,6 @@ trap 'cleanup; exit 143' TERM
 
 make_work_dir() {
 	work_dir=$(mktemp -d "${TMPDIR:-/tmp}/staging-image.XXXXXX") || fail "could not create a temp directory"
-}
-
-require() {
-	local name
-	for name in "$@"; do
-		if [[ -z "${!name:-}" ]]; then
-			fail "$name is not set"
-		fi
-	done
 }
 
 sha256_of() {
@@ -91,21 +85,10 @@ parse_repo() {
 	fi
 }
 
-require_retries() {
-	require AWS_RETRY_MODE AWS_MAX_ATTEMPTS
-}
-
 require_practice() {
 	require PRACTICE
 	if [[ "$PRACTICE" != true && "$PRACTICE" != false ]]; then
 		fail "PRACTICE must be true or false, not $(printf '%q' "$PRACTICE")"
-	fi
-}
-
-require_digest() {
-	require DIGEST
-	if [[ ! "$DIGEST" =~ $DIGEST_RE ]]; then
-		fail "DIGEST $(printf '%q' "$DIGEST") is not sha256:<64 lowercase hex>"
 	fi
 }
 
@@ -120,11 +103,6 @@ ecr() {
 	aws ecr "$operation" --registry-id "$registry_id" --repository-name "$REPO_NAME" --region "$region" "$@" \
 		--output json $AWS_TIMEOUTS >"$work_dir/out" 2>"$work_dir/err" || rc=$?
 	return "$rc"
-}
-
-# Prints the last call's error output (AWS error text; no credentials) to stderr.
-show_error() {
-	sed 's/^/  /' "$work_dir/err" >&2 || true
 }
 
 # Sets tags_file to the tags on DIGEST, one per line.
@@ -224,22 +202,6 @@ read_manifest() {
 
 # --- commands ----------------------------------------------------------------------------------------------------
 
-cmd_no_env_credentials() {
-	local name found=0
-	for name in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_PROFILE AWS_DEFAULT_PROFILE \
-		AWS_CONFIG_FILE AWS_SHARED_CREDENTIALS_FILE AWS_CREDENTIAL_FILE BOTO_CONFIG AWS_WEB_IDENTITY_TOKEN_FILE \
-		AWS_CONTAINER_CREDENTIALS_RELATIVE_URI AWS_CONTAINER_CREDENTIALS_FULL_URI AWS_EC2_METADATA_SERVICE_ENDPOINT; do
-		if [[ -n "${!name+set}" ]]; then
-			echo "✘ $name is set in the job environment"
-			found=1
-		fi
-	done
-	if ((found == 1)); then
-		fail "AWS credentials must reach steps only through step outputs (check output-env-credentials)"
-	fi
-	ok "no AWS credentials in the job environment"
-}
-
 cmd_login() {
 	local rc=0
 	parse_repo check-region
@@ -299,25 +261,7 @@ cmd_check_build() {
 	check_testing_tag
 	check_mode_separation
 
-	# Provenance and the SBOM add one attestation entry per platform (unknown/unknown), which is skipped. An entry
-	# marked as an attestation with any other platform is listed as attestation:<platform>, so it fails the check
-	# and can't stand in for an image. Every other entry has to be linux/amd64 or linux/arm64.
-	if ! entries=$(jq -r '
-		.manifests // error("no manifests")
-		| map(
-			(.platform // error("no platform") | "\(.os)/\(.architecture)\(if .variant then "/" + .variant else "" end)")
-				as $platform
-			| if .annotations."vnd.docker.reference.type" != "attestation-manifest" then $platform
-			elif $platform == "unknown/unknown" then empty
-			else "attestation:\($platform)" end)
-		| sort | join(" ")
-	' "$work_dir/manifest"); then
-		fail "could not read the platforms of $DIGEST"
-	fi
-	case "$entries" in
-	"linux/amd64 linux/arm64" | "linux/amd64 linux/arm64/v8") ok "platforms: $entries" ;;
-	*) fail "expected exactly linux/amd64 and linux/arm64, found: ${entries:-nothing}" ;;
-	esac
+	check_platforms "$work_dir/manifest" "$DIGEST" || exit 1
 
 	# Nothing here ties ROOTFS to DIGEST: this relies on ROOTFS being the type=local export of the same build
 	# step that pushed DIGEST (release.yml).

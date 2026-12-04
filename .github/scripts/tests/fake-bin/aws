@@ -14,6 +14,13 @@
 #
 # Every call is logged to $FAKE_DIR/aws.calls as "<args> | retry=<AWS_RETRY_MODE>,<AWS_MAX_ATTEMPTS>".
 # Anything unexpected is appended to $FAKE_VIOLATIONS and the fake exits 99.
+#
+# publish-image.sh's call, handled before the ecr calls below (it reads the public repo with crane, not aws):
+#   aws ecr-public get-login-password --region us-east-1 --cli-read-timeout 30 --cli-connect-timeout 10
+# Its route key is public:get-login-password, in the same routes file; it is logged to $FAKE_DIR/aws-public.calls in
+# the same format as aws.calls.
+# Every call, ecr ones included, is also appended to $FAKE_DIR/order.log as "aws <args> | key=<AWS_ACCESS_KEY_ID>",
+# so a test can check the order of aws and crane calls and which credentials each aws call ran with.
 
 set -euo pipefail
 
@@ -22,17 +29,69 @@ violation() {
 	exit 99
 }
 
-[[ $# -ge 2 && "$1" == ecr ]] || violation "unexpected call: $*"
-operation=$2
-shift 2
-args=("$@")
-retry="retry=${AWS_RETRY_MODE:-},${AWS_MAX_ATTEMPTS:-}"
+echo "aws $* | key=${AWS_ACCESS_KEY_ID:-}" >>"$FAKE_DIR/order.log"
 
+# replay <key> : prints the Nth reply routed for the key (the last one repeats), then exits with its status.
+replay() {
+	local key=$1 route calls index reply
+	local -a replies
+	echo "$key" >>"$FAKE_DIR/aws.keys"
+	route=$(awk -v key="$key" '$1 == key { print $2 }' "$FAKE_DIR/aws.routes")
+	[[ -n "$route" ]] || violation "no route for $key"
+	calls=$(grep -cxF -- "$key" "$FAKE_DIR/aws.keys")
+	IFS=, read -r -a replies <<<"$route"
+	index=$((calls - 1))
+	if ((index >= ${#replies[@]})); then
+		index=$((${#replies[@]} - 1))
+	fi
+	reply="$FAKE_DIR/aws/${replies[$index]}"
+	[[ -f "$reply.out" || -f "$reply.exit" ]] || violation "missing reply ${replies[$index]}"
+	if [[ -f "$reply.out" ]]; then
+		cat "$reply.out"
+	fi
+	if [[ -f "$reply.err" ]]; then
+		cat "$reply.err" >&2
+	fi
+	if [[ -f "$reply.exit" ]]; then
+		exit "$(cat "$reply.exit")"
+	fi
+	exit 0
+}
+
+# The call ends with the CLI timeouts every script passes. Reads args (the arguments after the operation).
 timeouts_at_end() {
 	local n=${#args[@]}
 	((n >= 4)) && [[ "${args[n - 4]}" == --cli-read-timeout && "${args[n - 3]}" == 30 &&
 		"${args[n - 2]}" == --cli-connect-timeout && "${args[n - 1]}" == 10 ]]
 }
+
+# --- ecr-public --------------------------------------------------------------------------------------------------
+
+if [[ "${1:-}" == ecr-public ]]; then
+	service=$1
+	operation=${2:-}
+	shift 2 || violation "unexpected call: $*"
+	args=("$@")
+	n=${#args[@]}
+	timeouts_at_end || violation "unexpected $service $operation arguments: ${args[*]:-}"
+	echo "$service $operation ${args[*]:-} | retry=${AWS_RETRY_MODE:-},${AWS_MAX_ATTEMPTS:-}" >>"$FAKE_DIR/aws-public.calls"
+	case "$service $operation" in
+	"ecr-public get-login-password")
+		[[ $n -eq 6 && "${args[0]}" == --region && "${args[1]}" == us-east-1 ]] ||
+			violation "unexpected get-login-password arguments: ${args[*]}"
+		replay public:get-login-password
+		;;
+	*) violation "unexpected $service operation: $operation" ;;
+	esac
+fi
+
+# --- ecr ---------------------------------------------------------------------------------------------------------
+
+[[ $# -ge 2 && "$1" == ecr ]] || violation "unexpected call: $*"
+operation=$2
+shift 2
+args=("$@")
+retry="retry=${AWS_RETRY_MODE:-},${AWS_MAX_ATTEMPTS:-}"
 
 case "$operation" in
 get-login-password)
@@ -59,18 +118,4 @@ describe-images | batch-get-image)
 esac
 
 echo "$logged | $retry" >>"$FAKE_DIR/aws.calls"
-
-route=$(awk -v key="$key" '$1 == key { print $2 }' "$FAKE_DIR/aws.routes")
-[[ -n "$route" ]] || violation "no route for $key"
-reply="$FAKE_DIR/aws/$route"
-
-[[ -f "$reply.out" || -f "$reply.exit" ]] || violation "missing reply $route"
-if [[ -f "$reply.out" ]]; then
-	cat "$reply.out"
-fi
-if [[ -f "$reply.err" ]]; then
-	cat "$reply.err" >&2
-fi
-if [[ -f "$reply.exit" ]]; then
-	exit "$(cat "$reply.exit")"
-fi
+replay "$key"
