@@ -7,7 +7,9 @@
 #   role-accounts          checks both role ARNs and writes publishAccountId and pullAccountId to $GITHUB_OUTPUT
 #   precheck-version-tags  reads all the version tags before anything is written; fails if any is on another digest
 #   copy-version-tags      copies DIGEST from the staging repo to the public repo under the version tags, reading
-#                          each one back, then writes publicRepo to $GITHUB_OUTPUT
+#                          each one back, then writes publicRepo to $GITHUB_OUTPUT. DIGEST must still carry this
+#                          run's -testing tag, unless its first version tag is already public on DIGEST (a re-run
+#                          finishing what it started)
 #   check-fresh            fails if a release higher than VERSION is published; writes previousReleaseDigest, the
 #                          digest of the highest release below VERSION (real runs; empty in practice runs). A real
 #                          run also fails if VERSION isn't in the production repo's tag list, or if that release
@@ -288,8 +290,12 @@ run_crane() {
 	fi
 }
 
-# The source digest carries this run's mode, by two independent signals: its tags in the staging repo (as the
-# staging steps check them), and the mode label of both images in the index.
+# The source digest carries this run's mode, by two independent signals: no tag of the other mode in the staging
+# repo (as the staging steps check them), and the mode label of both images in the index. A digest with no tags
+# passes the first trivially, so only the label checks it; the copy loop takes such a digest only once its first
+# version tag is already public on it.
+# It also looks for this run's -testing tag. Without it, testing_moved=1 rather than a failure here: the copy loop
+# refuses the digest only if nothing is published yet (see there).
 check_source_mode() {
 	local rc=0 tag bad="" found=0 arch label expected
 	# shellcheck disable=SC2086 # AWS_TIMEOUTS is split into its flags on purpose
@@ -313,8 +319,9 @@ check_source_mode() {
 		elif [[ "$PRACTICE" == false && "$tag" == rehearsal-* ]]; then
 			bad=$tag
 		fi
-		# The stage tag is the first version tag: release-tags.sh's stageTag, named again by public-tags.sh.
-		if [[ "$tag" == "${tag_list[0]}" ]]; then
+		# The build tag is the first version tag + -testing, as release-tags.sh names testingTag. Staging tags can be
+		# moved, so a later build of the same version takes it away from this digest.
+		if [[ "$tag" == "${tag_list[0]}-testing" ]]; then
 			found=1
 		fi
 	done <"$work_dir/tags"
@@ -324,10 +331,13 @@ check_source_mode() {
 	if [[ -n "$bad" ]]; then
 		fail "real run, but $IMAGE_REPO@$DIGEST has the practice tag $bad"
 	fi
-	if ((found == 0)); then
-		fail "$IMAGE_REPO@$DIGEST doesn't carry the stage tag ${tag_list[0]} (tags: $(tr '\n' ' ' <"$work_dir/tags"))"
+	if ((found == 1)); then
+		ok "$IMAGE_REPO@$DIGEST carries ${tag_list[0]}-testing and has no tags of the other mode"
+	else
+		testing_moved=1
+		echo "  $IMAGE_REPO@$DIGEST doesn't carry ${tag_list[0]}-testing (tags: $(tr '\n' ' ' <"$work_dir/tags"))"
+		ok "$IMAGE_REPO@$DIGEST has no tags of the other mode"
 	fi
-	ok "$IMAGE_REPO@$DIGEST is staged as ${tag_list[0]} and has no tags of the other mode"
 
 	expected=real
 	if [[ "$PRACTICE" == true ]]; then
@@ -390,7 +400,8 @@ cmd_precheck_version_tags() {
 }
 
 cmd_copy_version_tags() {
-	local tag
+	local tag resuming=0
+	testing_moved=0
 	check_target || exit 1
 	require_retries
 	require_digest
@@ -418,16 +429,28 @@ cmd_copy_version_tags() {
 		read_public_tag "$tag"
 		if [[ "$tag_digest" == "$DIGEST" ]]; then
 			ok "$tag already points at $DIGEST"
+			resuming=1
 			continue
 		fi
 		if [[ -n "$tag_digest" ]]; then
 			fail "$tag now points at $tag_digest, not $DIGEST; stopping"
 		fi
-		# Every tag is copied from the staged image with `crane copy`, not `crane tag`.
+		# Tags are written in order, so a run that published before has its first tag on DIGEST. That run may finish
+		# after a later build moved -testing; a run with nothing published must still carry it. This rests on one read
+		# of the first tag: if an earlier write landed but its read-back gave up, a quick re-run can still read it as
+		# absent and stop here. That fails safe; re-run again once the tag shows.
+		if ((testing_moved == 1 && resuming == 0)); then
+			fail "$IMAGE_REPO@$DIGEST doesn't carry ${tag_list[0]}-testing and nothing is published yet;" \
+				"publish from the run whose build carries it"
+		fi
+		# Every tag is copied from the staging repo's image with `crane copy`, not `crane tag`.
 		run_crane "copy $IMAGE_REPO@$DIGEST to $PUBLIC_REPO:$tag" copy "$IMAGE_REPO@$DIGEST" "$PUBLIC_REPO:$tag"
 		# Version tags were absent before this run, so absent is the only other value the read-back accepts.
 		read_back "$tag" "$DIGEST" null
 	done
+	if ((testing_moved == 1)); then
+		ok "${tag_list[0]} was already public on $DIGEST, so this run finished without its -testing tag"
+	fi
 
 	# A last look at what was published. It runs after the writes, so it reports a bad publish rather than
 	# preventing one, and it does not retry: a read that doesn't match fails the run safely, and a re-run skips every tag

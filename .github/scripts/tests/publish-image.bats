@@ -129,6 +129,14 @@ staging_tags() {
 	aws_route "describe-images:imageDigest=$DIGEST" staging-digest
 }
 
+# The staging image has no tags at all. Real ECR then leaves imageTags out of the reply rather than sending [].
+staging_untagged() {
+	aws_reply staging-digest "$(jq -n --arg d "$DIGEST" --arg a "$STAGING_ACCOUNT" '
+		{imageDetails: [{registryId: $a, repositoryName: "ascp", imageDigest: $d,
+			imageManifestMediaType: "application/vnd.oci.image.index.v1+json"}]}')"
+	aws_route "describe-images:imageDigest=$DIGEST" staging-digest
+}
+
 # --- fake crane replies ------------------------------------------------------------------------------------------
 
 crane_route() { set_route crane "$@"; }
@@ -165,7 +173,7 @@ good_routes() {
 	aws_route get-login-password pull-password
 	aws_reply public-password PUBLICPASSWORDMARKER
 	aws_route public:get-login-password public-password
-	staging_tags "$stage_tag-testing" "$stage_tag"
+	staging_tags "$stage_tag-testing"
 	crane_config "$mode"
 	: >"$FAKE_DIR/crane/ok.out"
 	for tag in $(tags); do
@@ -454,7 +462,7 @@ digest $PROD:3.1.5-linux-arm64"
 	publish copy-version-tags
 	expect_status 0
 	has_line "✔ using the pull role's own credentials"
-	has_line "✔ $STAGING_REPO@$DIGEST is staged as rehearsal-7 and has no tags of the other mode"
+	has_line "✔ $STAGING_REPO@$DIGEST carries rehearsal-7-testing and has no tags of the other mode"
 	has_line "✔ both images are labelled $LABEL=practice"
 	has_line "✔ platforms: linux/amd64 linux/arm64"
 	has_line "✔ published $SANDBOX@$DIGEST as rehearsal-7 rehearsal-7-linux-amd64 rehearsal-7-linux-arm64"
@@ -489,7 +497,7 @@ crane manifest $SANDBOX@$DIGEST"
 	publish copy-version-tags
 	expect_status 0
 	has_line "✔ target $PROD (real run, the production repo)"
-	has_line "✔ $STAGING_REPO@$DIGEST is staged as 3.1.5 and has no tags of the other mode"
+	has_line "✔ $STAGING_REPO@$DIGEST carries 3.1.5-testing and has no tags of the other mode"
 	has_line "✔ both images are labelled $LABEL=real"
 	has_line "✔ published $PROD@$DIGEST as 3.1.5 3.1.5-linux-amd64 3.1.5-linux-arm64"
 	expect_eq "$(grep '^copy ' "$FAKE_DIR/crane.calls")" "copy $STAGING_REPO@$DIGEST $PROD:3.1.5
@@ -616,18 +624,87 @@ copy rehearsal-7-linux-arm64"
 	expect_clean
 }
 
-@test "copy: the source digest must carry this run's stage tag, before any public write" {
+@test "copy: with nothing published, the source digest must still carry this run's -testing tag, before any write" {
 	local tags
-	# Only the -testing tag, or another run's stage tag.
-	for tags in "rehearsal-7-testing" "rehearsal-8-testing rehearsal-8"; do
+	# No tags left (a later build moved the -testing tag away), another run's -testing tag, or only the version name.
+	for tags in "" "rehearsal-8-testing" "rehearsal-7"; do
 		setup
 		good_routes
+		# shellcheck disable=SC2086 # split into one argument per tag on purpose
 		staging_tags $tags
 		publish copy-version-tags
 		expect_status 1
-		has_line "✘ $STAGING_REPO@$DIGEST doesn't carry the stage tag rehearsal-7 (tags: $tags )"
+		has_line "  $STAGING_REPO@$DIGEST doesn't carry rehearsal-7-testing (tags: ${tags:+$tags })"
+		has_line "✘ $STAGING_REPO@$DIGEST doesn't carry rehearsal-7-testing and nothing is published yet; publish from the run whose build carries it"
 		expect_eq "$(crane_writes)" ""
-		expect_no_public_reads
+		expect_eq "$(reads_of rehearsal-7)" 1
+		expect_eq "$(reads_of rehearsal-7-linux-amd64)" 0
+		expect_clean
+	done
+}
+
+@test "copy: a real run whose -testing tag was moved to a newer build refuses, before any public write" {
+	real_run
+	good_routes
+	staging_untagged
+	publish copy-version-tags
+	expect_status 1
+	has_line "  $STAGING_REPO@$DIGEST doesn't carry 3.1.5-testing (tags: )"
+	has_line "✘ $STAGING_REPO@$DIGEST doesn't carry 3.1.5-testing and nothing is published yet; publish from the run whose build carries it"
+	expect_eq "$(crane_writes)" ""
+	expect_eq "$(cat "$GITHUB_OUTPUT")" ""
+	expect_clean
+}
+
+@test "copy: without -testing, a later tag already public doesn't count as a re-run while the first tag is absent" {
+	local states state tag i
+	# This workflow writes the first tag first, so these mixes never come from an earlier attempt of this run.
+	for states in "absent ours absent" "absent absent ours" "absent ours ours"; do
+		setup
+		real_run
+		good_routes
+		staging_tags
+		i=0
+		for state in $states; do
+			i=$((i + 1))
+			tag=$(tags | cut -d' ' -f"$i")
+			if [[ "$state" == ours ]]; then
+				tag_route "$tag" ours
+			fi
+		done
+		publish copy-version-tags
+		expect_status 1
+		has_line "✘ $STAGING_REPO@$DIGEST doesn't carry 3.1.5-testing and nothing is published yet; publish from the run whose build carries it"
+		expect_eq "$(crane_writes)" ""
+		expect_eq "$(cat "$GITHUB_OUTPUT")" ""
+		expect_clean
+	done
+}
+
+@test "copy: a re-run that already published its first tag finishes even after a later build moved -testing" {
+	local states state tag expected i
+	# Tags are written in order, so a run that published before has its first tag on DIGEST.
+	for states in "ours absent absent" "ours ours absent" "ours ours ours"; do
+		setup
+		real_run
+		good_routes
+		staging_untagged
+		expected="" i=0
+		for state in $states; do
+			i=$((i + 1))
+			tag=$(tags | cut -d' ' -f"$i")
+			if [[ "$state" == ours ]]; then
+				tag_route "$tag" ours
+			else
+				expected="$expected${expected:+$'\n'}copy $tag"
+			fi
+		done
+		publish copy-version-tags
+		expect_status 0
+		has_line "  $STAGING_REPO@$DIGEST doesn't carry 3.1.5-testing (tags: )"
+		has_line "✔ 3.1.5 was already public on $DIGEST, so this run finished without its -testing tag"
+		expect_eq "$(crane_writes)" "$expected"
+		expect_eq "$(cat "$GITHUB_OUTPUT")" "publicRepo=$PROD"
 		expect_clean
 	done
 }
@@ -637,7 +714,7 @@ copy rehearsal-7-linux-arm64"
 	for tag in 3.1.4 3.1.4-testing; do
 		setup
 		good_routes
-		staging_tags rehearsal-7-testing rehearsal-7 "$tag"
+		staging_tags rehearsal-7-testing "$tag"
 		publish copy-version-tags
 		expect_status 1
 		has_line "✘ practice run, but $STAGING_REPO@$DIGEST has the release tag $tag"
@@ -653,7 +730,7 @@ copy rehearsal-7-linux-arm64"
 		setup
 		real_run
 		good_routes
-		staging_tags 3.1.5-testing 3.1.5 "$tag"
+		staging_tags 3.1.5-testing "$tag"
 		publish copy-version-tags
 		expect_status 1
 		has_line "✘ real run, but $STAGING_REPO@$DIGEST has the practice tag $tag"
