@@ -369,6 +369,8 @@ For cluster hardening guidance, refer to the [Kubernetes Pod Security Standards 
 
 Images published by the repository's release workflow are signed with [cosign](https://github.com/sigstore/cosign), keyless: the signature shows that the image was published by `.github/workflows/release.yml` on the `main` branch of this repository, and it is recorded in Sigstore's public transparency log. Images released before that workflow are not signed.
 
+Only images in `public.ecr.aws/aws-secrets-manager/secrets-store-csi-driver-provider-aws` are releases. The workflow's practice runs sign images in other repositories with the same identity, so check the repository as well as the signature.
+
 To verify an image (cosign v3 or later):
 
 ```shell
