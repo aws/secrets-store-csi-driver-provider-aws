@@ -323,6 +323,15 @@ describe-images $ECR_ARGS --image-ids imageDigest=$DIGEST $TIMEOUTS | retry=stan
 	expect_eq "$(count_lines "$FAKE_DIR/aws.calls")" 0
 }
 
+@test "check-build: PRACTICE other than true/false fails before any AWS call" {
+	export PRACTICE=yes
+	staging check-build
+	expect_status 1
+	has_line "✘ PRACTICE must be true or false, not yes"
+	expect_eq "$(count_lines "$FAKE_DIR/aws.calls")" 0
+	expect_eq "$(cat "$GITHUB_OUTPUT")" ""
+}
+
 @test "check-build: a missing build copy, or one without exactly the 2 platform folders, fails" {
 	good_build_routes
 	rm -rf "$ROOTFS"

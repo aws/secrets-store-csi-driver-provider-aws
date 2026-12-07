@@ -169,7 +169,9 @@ check_mode_separation() {
 			bad=$tag
 		fi
 		if [[ -n "$bad" ]]; then
-			# Always remove the practice tag, never a release tag.
+			# Always remove the practice tag, never a release tag: a real run can move a release tag to the real
+			# image at any time, and it's that image's only tag, so deleting it would delete the image. This run's
+			# practice tag only moves on a re-run of this run.
 			remove=$bad
 			if [[ "$PRACTICE" == true ]]; then
 				remove=$TESTING_TAG
