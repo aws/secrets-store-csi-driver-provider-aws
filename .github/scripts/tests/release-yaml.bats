@@ -155,8 +155,13 @@ YAML
 
 @test "build: practice environment when practice, staging otherwise, and the staging repo name from its settings" {
 	expect_eq "$(yq_job build '.environment')" "\${{ inputs.practice && 'practice' || 'staging' }}"
+	expect_eq "$(yq_step build 'Work out tags, build args and labels' '.env | keys | join(" ")')" \
+		"VERSION PRACTICE STAGING_REGISTRY STAGING_REPO_NAME"
 	expect_eq "$(yq_step build 'Work out tags, build args and labels' '.env.STAGING_REPO_NAME')" \
 		'${{ vars.STAGING_REPO_NAME }}'
+	# The scripts after it use the address release-tags.sh checked, not one made from the settings again.
+	expect_eq "$(yq_step build 'Log in to the staging registry' '.env.IMAGE_REPO')" '${{ steps.tags.outputs.imageRepo }}'
+	expect_eq "$(yq_step build 'Check the pushed image' '.env.IMAGE_REPO')" '${{ steps.tags.outputs.imageRepo }}'
 }
 
 # --- publish-version-tags --------------------------------------------------------------------------------------------
@@ -184,6 +189,8 @@ YAML
 
 @test "publish-version-tags: practice environment when practice, prod otherwise" {
 	expect_eq "$(yq_job publish-version-tags '.environment')" "\${{ inputs.practice && 'practice' || 'prod' }}"
+	# yq keeps only the last of two same-named keys, so count the lines too.
+	expect_eq "$(count_matching "$(job_block "$RELEASE" publish-version-tags)" '^    environment:')" 1
 }
 
 @test "publish-version-tags: least-privilege permissions, a fixed runner, a timeout and the publicRepo output" {

@@ -76,7 +76,7 @@ parse_repo() {
 	fi
 	registry_id=${BASH_REMATCH[1]}
 	region=${BASH_REMATCH[2]}
-	repo_name=${BASH_REMATCH[4]}
+	repo_name=${IMAGE_REPO##*/}
 	registry=${IMAGE_REPO%/*}
 	if [[ "${1:-}" == check-region ]]; then
 		require AWS_REGION

@@ -33,7 +33,7 @@ REGISTRY_MAX_REPO_LENGTH=255
 # The real staging repo's name. A literal for the same reason: a practice run uses its own repo, named in GitHub
 # settings, and never this one; a real run uses only this one.
 REGISTRY_STAGING_REPO_NAME=ascp
-# A private staging repo, <account>.dkr.ecr.<region>.amazonaws.com/<name>. BASH_REMATCH: 1 account, 2 region, 4 name.
+# A private staging repo, <account>.dkr.ecr.<region>.amazonaws.com/<name>. BASH_REMATCH: 1 account, 2 region.
 # The name is one REGISTRY_PART, which is also ECR's rule for a name without a "/" (names with one are refused).
 # release-tags.sh also checks ECR's 2-character minimum and that the whole address is at most
 # REGISTRY_MAX_REPO_LENGTH long, so a bad name fails before the build, not inside it.

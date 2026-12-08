@@ -164,7 +164,7 @@ parse_staging_repo() {
 	fi
 	staging_account=${BASH_REMATCH[1]}
 	staging_region=${BASH_REMATCH[2]}
-	staging_repo_name=${BASH_REMATCH[4]}
+	staging_repo_name=${IMAGE_REPO##*/}
 	staging_registry=${IMAGE_REPO%/*}
 	check_staging_repo_name "$staging_repo_name" || exit 1
 }
