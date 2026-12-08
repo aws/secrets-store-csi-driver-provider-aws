@@ -7,11 +7,15 @@ name: Release
 # anonymously that each alias serves it and that the signature verifies, and finally, in a real run, opens a pull
 # request that points deployment/aws-provider-installer.yaml at the new version.
 #
-# "Practice run" (ticked by default) uses the version already on main and tags rehearsal-<run id>-testing. It
-# publishes to the sandbox public repo (the sandbox environment, no approval), under rehearsal-<run id> tags only.
-# Untick it for a real release: that tags <version>-testing, then, after an approval in the prod environment, writes
-# the public version tags, and, after a second approval, the alias tags. The staging repo deletes every image after
-# 88 days.
+# "Practice run" (ticked by default) uses the version already on main and tags rehearsal-<run id>-testing. The build
+# and publish jobs run in the practice environment (no approval), whose settings point at a separate staging repo
+# and public repo, so a practice run never writes to the real ones; it publishes under rehearsal-<run id> tags only.
+# (It still reads the real public repo's tags, anonymously, to check the version and that no newer release is out.)
+# Set every variable these jobs read on the environment itself: GitHub falls back to a repository variable of the
+# same name when the environment has none, and that could point a practice run at a real account.
+# Untick it for a real release: that builds in the staging environment and tags <version>-testing, then, after an
+# approval in the prod environment, writes the public version tags, and, after a second approval, the alias tags.
+# Both staging repos, the real one and the practice one, delete every image after 88 days.
 #
 # One run at a time (the release-image concurrency group): a real run waiting for its approval holds the group,
 # so later runs, practice ones too, wait behind it.
@@ -109,7 +113,7 @@ jobs:
     # Only the real repo has the staging role; a fork run skips build and integ instead of failing.
     if: github.repository == 'aws/secrets-store-csi-driver-provider-aws'
     runs-on: ubuntu-latest
-    environment: staging
+    environment: ${{ inputs.practice && 'practice' || 'staging' }}
     # arm64 builds under QEMU.
     timeout-minutes: 90
     permissions:
@@ -145,6 +149,7 @@ jobs:
           VERSION: ${{ inputs.version }}
           PRACTICE: ${{ inputs.practice }}
           STAGING_REGISTRY: ${{ vars.STAGING_REGISTRY }}
+          STAGING_REPO_NAME: ${{ vars.STAGING_REPO_NAME }}
 
       # id-token: write covers the whole job, so every step here, setup actions and post steps included, can request
       # the job's OIDC token and with it the push role. The pins stop the pinned code from changing under us: every
@@ -276,7 +281,7 @@ jobs:
     # A fixed image, not ubuntu-latest (which moves to a new Ubuntu release in November 2026): the steps rely on
     # the preinstalled aws, jq and python3.
     runs-on: ubuntu-24.04
-    environment: ${{ inputs.practice && 'sandbox' || 'prod' }}
+    environment: ${{ inputs.practice && 'practice' || 'prod' }}
     timeout-minutes: 30
     permissions:
       contents: read
@@ -488,7 +493,7 @@ jobs:
     if: github.repository == 'aws/secrets-store-csi-driver-provider-aws'
     # A fixed image, not ubuntu-latest: the steps rely on the preinstalled aws, jq and python3.
     runs-on: ubuntu-24.04
-    environment: ${{ inputs.practice && 'sandbox' || 'prod' }}
+    environment: ${{ inputs.practice && 'practice' || 'prod' }}
     timeout-minutes: 30
     permissions:
       contents: read

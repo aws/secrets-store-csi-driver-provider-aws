@@ -41,7 +41,8 @@ lib() {
 	' lib "$LIB" "$@"
 }
 
-@test "it is shared: staging-image.sh, publish-image.sh and verify-public-image.sh source it" {
+@test "it is shared: staging-image.sh, publish-image.sh, verify-public-image.sh and release-tags.sh source it" {
+	grep -qxF 'source "$(dirname "${BASH_SOURCE[0]}")/registry-lib.sh"' "$SCRIPTS_DIR/release-tags.sh"
 	grep -qxF 'source "$(dirname "${BASH_SOURCE[0]}")/registry-lib.sh"' "$SCRIPTS_DIR/staging-image.sh"
 	grep -qxF 'source "$(dirname "${BASH_SOURCE[0]}")/registry-lib.sh"' "$SCRIPTS_DIR/publish-image.sh"
 	grep -qxF 'source "$(dirname "${BASH_SOURCE[0]}")/registry-lib.sh"' "$SCRIPTS_DIR/verify-public-image.sh"
@@ -104,6 +105,46 @@ lib() {
 	has_line "✘ PUBLIC_REPO is not set"
 	has_line "rc=1"
 	lacks_text "✔"
+}
+
+# --- check_staging_repo_name -------------------------------------------------------------------------------------
+
+@test "check_staging_repo_name: a real run must use ascp, a practice run anything else" {
+	PRACTICE=false lib check_staging_repo_name ascp
+	expect_eq "$output" "rc=0"
+	PRACTICE=true lib check_staging_repo_name ascp-practice
+	expect_eq "$output" "rc=0"
+
+	PRACTICE=true lib check_staging_repo_name ascp
+	has_line "✘ a practice run must not use the real staging repo ascp"
+	has_line "rc=1"
+	local name
+	for name in ascp-practice ascp-x xascp ascp2; do
+		PRACTICE=false lib check_staging_repo_name "$name"
+		has_line "✘ a real run must use the staging repo ascp, not $name"
+		has_line "rc=1"
+	done
+}
+
+@test "check_staging_repo_name: an empty name, or a bad or unset PRACTICE, is refused" {
+	local practice
+	for practice in true false; do
+		PRACTICE=$practice lib check_staging_repo_name ""
+		has_line "✘ the staging repo name is empty"
+		has_line "rc=1"
+		PRACTICE=$practice lib check_staging_repo_name
+		has_line "✘ the staging repo name is empty"
+		has_line "rc=1"
+	done
+	for practice in True TRUE ""; do
+		PRACTICE=$practice lib check_staging_repo_name ascp
+		has_line "✘ PRACTICE must be true or false, not $(printf '%q' "$practice")"
+		has_line "rc=1"
+	done
+	unset PRACTICE
+	lib check_staging_repo_name ascp
+	has_line "✘ PRACTICE must be true or false, not ''"
+	has_line "rc=1"
 }
 
 # --- check_platforms ---------------------------------------------------------------------------------------------

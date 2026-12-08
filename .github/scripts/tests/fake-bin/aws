@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 #
-# Test fake for the AWS CLI. Accepts only the exact ECR calls staging-image.sh makes:
+# Test fake for the AWS CLI. Accepts only the exact ECR calls staging-image.sh and publish-image.sh make:
 #   aws ecr get-login-password --region <r> --cli-read-timeout 30 --cli-connect-timeout 10
-#   aws ecr <describe-images | batch-get-image> --registry-id <id> --repository-name ascp --region <r>
+#   aws ecr <describe-images | batch-get-image> --registry-id <id> --repository-name <name> --region <r>
 #       --image-ids imageDigest=<digest> --output json --cli-read-timeout 30 --cli-connect-timeout 10
 #
 # $FAKE_DIR/aws.routes has one line per request: "<key> <reply>". Every call with a key gets that reply. Keys:
@@ -104,7 +104,8 @@ get-login-password)
 describe-images | batch-get-image)
 	n=${#args[@]}
 	if ((n < 12)) || [[ "${args[0]}" != --registry-id || ! "${args[1]}" =~ ^[0-9]{12}$ ||
-		"${args[2]}" != --repository-name || "${args[3]}" != ascp || "${args[4]}" != --region ||
+		"${args[2]}" != --repository-name || ! "${args[3]}" =~ ^[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*$ ||
+		"${args[4]}" != --region ||
 		"${args[n - 6]}" != --output || "${args[n - 5]}" != json ]] || ! timeouts_at_end; then
 		violation "unexpected $operation arguments: ${args[*]}"
 	fi

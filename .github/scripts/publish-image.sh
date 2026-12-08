@@ -30,7 +30,8 @@
 #   AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN   the publish role's credentials, on the step's env:
 #   RUNNER_TEMP
 # copy-image only:
-#   IMAGE_REPO             <account>.dkr.ecr.<region>.amazonaws.com/ascp, the staging repo
+#   IMAGE_REPO             <account>.dkr.ecr.<region>.amazonaws.com/<name>, the staging repo: ascp exactly when
+#                          PRACTICE is false
 #   STAGING_PULL_ROLE_ARN  the read-only role in the staging account; must be in the staging repo's account
 #   STAGING_PULL_ACCESS_KEY_ID, STAGING_PULL_SECRET_ACCESS_KEY, STAGING_PULL_SESSION_TOKEN   that role's credentials,
 #                          from its own login, on the step's env:
@@ -65,7 +66,6 @@ set -euo pipefail
 # shellcheck source-path=SCRIPTDIR source=registry-lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/registry-lib.sh"
 
-readonly STAGING_REPO_RE='^([0-9]{12})\.dkr\.ecr\.([a-z]{2}(-[a-z]+)+-[0-9])\.amazonaws\.com/ascp$'
 readonly ROLE_ARN_RE='^arn:aws:iam::([0-9]{12}):role/([A-Za-z0-9+=,.@_-]+/)*[A-Za-z0-9+=,.@_-]{1,64}$'
 readonly RELEASE_TAG_RE='^[0-9]+\.[0-9]+\.[0-9]+(-testing)?$'
 readonly DIGITS_RE='^[0-9]+$'
@@ -155,15 +155,18 @@ require_alias_tags() {
 	fi
 }
 
-# Sets staging_account, staging_region and staging_registry from IMAGE_REPO.
+# Sets staging_account, staging_region, staging_repo_name and staging_registry from IMAGE_REPO, and checks the repo
+# is the right one for PRACTICE.
 parse_staging_repo() {
 	require IMAGE_REPO
-	if [[ ! "$IMAGE_REPO" =~ $STAGING_REPO_RE ]]; then
-		fail "IMAGE_REPO $(printf '%q' "$IMAGE_REPO") is not <account>.dkr.ecr.<region>.amazonaws.com/ascp"
+	if [[ ! "$IMAGE_REPO" =~ $REGISTRY_STAGING_REPO_RE ]]; then
+		fail "IMAGE_REPO $(printf '%q' "$IMAGE_REPO") is not <account>.dkr.ecr.<region>.amazonaws.com/<name>"
 	fi
 	staging_account=${BASH_REMATCH[1]}
 	staging_region=${BASH_REMATCH[2]}
+	staging_repo_name=${BASH_REMATCH[4]}
 	staging_registry=${IMAGE_REPO%/*}
+	check_staging_repo_name "$staging_repo_name" || exit 1
 }
 
 # parse_role_arn <variable name> : sets role_account to the account in that role ARN.
@@ -307,7 +310,7 @@ run_crane() {
 check_source_mode() {
 	local rc=0 tag bad="" found=0 arch label expected
 	# shellcheck disable=SC2086 # AWS_TIMEOUTS is split into its flags on purpose
-	with_pull_credentials aws ecr describe-images --registry-id "$staging_account" --repository-name ascp \
+	with_pull_credentials aws ecr describe-images --registry-id "$staging_account" --repository-name "$staging_repo_name" \
 		--region "$staging_region" --image-ids "imageDigest=$DIGEST" --output json \
 		$AWS_TIMEOUTS >"$work_dir/out" 2>"$work_dir/err" || rc=$?
 	if ((rc != 0)); then
@@ -502,7 +505,7 @@ cmd_write_version_tags() {
 # Moving the aliases is wrong only if a higher release is already published, so only that (or a failed read)
 # stops the run. Only releases above VERSION matter here.
 # Both modes read the production repo's tag list anonymously with crane, which follows the pages and retries
-# throttling itself (a practice run's own repo is the sandbox one). A real run also stops if VERSION itself isn't
+# throttling itself (a practice run's own repo is the practice one). A real run also stops if VERSION itself isn't
 # in the list: publish-version-tags put it there, so its absence means the read missed tags (or read the wrong
 # repo), and then "nothing higher" can't be trusted either. It then reads the digest of the release before VERSION.
 # A practice run skips both: VERSION isn't in the production repo during practice.

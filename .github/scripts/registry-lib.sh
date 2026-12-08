@@ -5,6 +5,7 @@
 # and no traps, and loading it runs nothing.
 #
 #   check_target            PUBLIC_REPO is a public.ecr.aws repo and the right one for PRACTICE (no network)
+#   check_staging_repo_name a staging repo name is the right one for PRACTICE (no network)
 #   check_platforms         an image index lists exactly linux/amd64 and linux/arm64
 #   require                 the named variables are set and not empty (stops at the first one that isn't)
 #   require_retries         AWS_RETRY_MODE and AWS_MAX_ATTEMPTS are set (the AWS CLI does the retries)
@@ -29,6 +30,18 @@ REGISTRY_PRODUCTION_REPO="public.ecr.aws/aws-secrets-manager/secrets-store-csi-d
 # "_", "__" or one or more "-".
 REGISTRY_PART='[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*'
 REGISTRY_MAX_REPO_LENGTH=255
+# The real staging repo's name. A literal for the same reason: a practice run uses its own repo, named in GitHub
+# settings, and never this one; a real run uses only this one.
+REGISTRY_STAGING_REPO_NAME=ascp
+# A private staging repo, <account>.dkr.ecr.<region>.amazonaws.com/<name>. BASH_REMATCH: 1 account, 2 region, 4 name.
+# The name is one REGISTRY_PART, which is also ECR's rule for a name without a "/" (names with one are refused).
+# release-tags.sh also checks ECR's 2-character minimum and that the whole address is at most
+# REGISTRY_MAX_REPO_LENGTH long, so a bad name fails before the build, not inside it.
+# shellcheck disable=SC2034 # used by the scripts that source this file
+REGISTRY_STAGING_REPO_RE="^([0-9]{12})\\.dkr\\.ecr\\.([a-z]{2}(-[a-z]+)+-[0-9])\\.amazonaws\\.com/($REGISTRY_PART)\$"
+# ECR's shortest repo name.
+# shellcheck disable=SC2034 # used by the scripts that source this file
+REGISTRY_MIN_STAGING_NAME_LENGTH=2
 
 # The values the scripts share: three patterns and the AWS CLI timeouts. Plain assignments, not readonly: a script
 # that sets its own `readonly` copy after sourcing this file still loads (a readonly name can't be set again).
@@ -68,6 +81,29 @@ check_target() {
 		ok "target $PUBLIC_REPO (practice run, not the production repo)"
 	else
 		ok "target $PUBLIC_REPO (real run, the production repo)"
+	fi
+}
+
+# check_staging_repo_name <name> : the staging repo is the real one exactly when PRACTICE is false. Reads only its
+# argument and PRACTICE: no network, no credentials. It checks the name only, not the account: the roles' trust
+# (each account's roles trust only its own GitHub environment) is what keeps a run in the right account.
+check_staging_repo_name() {
+	local name=${1:-}
+	if [[ -z "$name" ]]; then
+		fail "the staging repo name is empty"
+		return 1
+	fi
+	if [[ "${PRACTICE:-}" != true && "${PRACTICE:-}" != false ]]; then
+		fail "PRACTICE must be true or false, not $(printf '%q' "${PRACTICE:-}")"
+		return 1
+	fi
+	if [[ "$PRACTICE" == true && "$name" == "$REGISTRY_STAGING_REPO_NAME" ]]; then
+		fail "a practice run must not use the real staging repo $REGISTRY_STAGING_REPO_NAME"
+		return 1
+	fi
+	if [[ "$PRACTICE" == false && "$name" != "$REGISTRY_STAGING_REPO_NAME" ]]; then
+		fail "a real run must use the staging repo $REGISTRY_STAGING_REPO_NAME, not $(printf '%q' "$name")"
+		return 1
 	fi
 }
 
