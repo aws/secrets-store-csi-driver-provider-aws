@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 #
-# The Release workflow's steps against the private staging repo (<account>.dkr.ecr.<region>.amazonaws.com/ascp).
+# The Release workflow's steps against the private staging repo (<account>.dkr.ecr.<region>.amazonaws.com/<name>:
+# ascp in a real run, the practice repo in a practice run).
 # One command per call:
 #
 #   no-env-credentials  fails if AWS credentials, or a pointer to them, are in the job environment (they must only
@@ -10,7 +11,8 @@
 #   check-build         checks the image the build pushed, then writes digest=<DIGEST> to $GITHUB_OUTPUT
 #
 # Inputs (environment):
-#   IMAGE_REPO          <account>.dkr.ecr.<region>.amazonaws.com/ascp (all but no-env-credentials)
+#   IMAGE_REPO          <account>.dkr.ecr.<region>.amazonaws.com/<name> (all but no-env-credentials); check-build
+#                       also checks <name> is the right one for PRACTICE
 #   AWS_REGION          must be the repo's region (login, check-build)
 #   AWS_RETRY_MODE, AWS_MAX_ATTEMPTS   must be set; the AWS CLI does the retries (login, check-build)
 #   PRACTICE, DIGEST, TESTING_TAG, VERSION, ROOTFS, GITHUB_OUTPUT   (check-build)
@@ -30,8 +32,6 @@ set -euo pipefail
 # shellcheck source-path=SCRIPTDIR source=registry-lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/registry-lib.sh"
 
-readonly REPO_NAME=ascp
-readonly REPO_RE='^([0-9]{12})\.dkr\.ecr\.([a-z]{2}(-[a-z]+)+-[0-9])\.amazonaws\.com/ascp$'
 readonly RELEASE_TAG_RE='^[0-9]+\.[0-9]+\.[0-9]+(-testing)?$'
 readonly BINARY=bin/secrets-store-csi-driver-provider-aws
 readonly MODULE=github.com/aws/secrets-store-csi-driver-provider-aws
@@ -68,14 +68,15 @@ sha256_of() {
 
 # --- inputs ------------------------------------------------------------------------------------------------------
 
-# Sets registry_id, registry and region from IMAGE_REPO. With "check-region", AWS_REGION must match.
+# Sets registry_id, registry, region and repo_name from IMAGE_REPO. With "check-region", AWS_REGION must match.
 parse_repo() {
 	require IMAGE_REPO
-	if [[ ! "$IMAGE_REPO" =~ $REPO_RE ]]; then
-		fail "IMAGE_REPO $(printf '%q' "$IMAGE_REPO") is not <account>.dkr.ecr.<region>.amazonaws.com/$REPO_NAME"
+	if [[ ! "$IMAGE_REPO" =~ $REGISTRY_STAGING_REPO_RE ]]; then
+		fail "IMAGE_REPO $(printf '%q' "$IMAGE_REPO") is not <account>.dkr.ecr.<region>.amazonaws.com/<name>"
 	fi
 	registry_id=${BASH_REMATCH[1]}
 	region=${BASH_REMATCH[2]}
+	repo_name=${BASH_REMATCH[4]}
 	registry=${IMAGE_REPO%/*}
 	if [[ "${1:-}" == check-region ]]; then
 		require AWS_REGION
@@ -100,7 +101,7 @@ ecr() {
 	local operation=$1 rc=0
 	shift
 	# shellcheck disable=SC2086 # AWS_TIMEOUTS is split into its flags on purpose
-	aws ecr "$operation" --registry-id "$registry_id" --repository-name "$REPO_NAME" --region "$region" "$@" \
+	aws ecr "$operation" --registry-id "$registry_id" --repository-name "$repo_name" --region "$region" "$@" \
 		--output json $AWS_TIMEOUTS >"$work_dir/out" 2>"$work_dir/err" || rc=$?
 	return "$rc"
 }
@@ -155,7 +156,7 @@ check_mode_separation() {
 				remove=$TESTING_TAG
 			fi
 			echo "  First check that $remove is still on $DIGEST (a re-run can move it). Then an admin can remove it with:" >&2
-			echo "  aws ecr batch-delete-image --registry-id $registry_id --repository-name $REPO_NAME --region $region --image-ids imageTag=$remove" >&2
+			echo "  aws ecr batch-delete-image --registry-id $registry_id --repository-name $repo_name --region $region --image-ids imageTag=$remove" >&2
 			if [[ "$PRACTICE" == true ]]; then
 				fail "practice run, but $DIGEST already has the release tag $bad"
 			fi
@@ -244,6 +245,7 @@ cmd_check_build() {
 	parse_repo check-region
 	require_retries
 	require_practice
+	check_staging_repo_name "$repo_name" || exit 1
 	require_digest
 	require VERSION TESTING_TAG ROOTFS GITHUB_OUTPUT
 	if [[ ! "$VERSION" =~ $VERSION_RE ]]; then

@@ -151,6 +151,14 @@ YAML
 	job_ids "$CHART_RELEASE" | grep -qxF integration-tests
 }
 
+# --- build -----------------------------------------------------------------------------------------------------------
+
+@test "build: practice environment when practice, staging otherwise, and the staging repo name from its settings" {
+	expect_eq "$(yq_job build '.environment')" "\${{ inputs.practice && 'practice' || 'staging' }}"
+	expect_eq "$(yq_step build 'Work out tags, build args and labels' '.env.STAGING_REPO_NAME')" \
+		'${{ vars.STAGING_REPO_NAME }}'
+}
+
 # --- publish-version-tags --------------------------------------------------------------------------------------------
 
 @test "publish-version-tags: needs build and integ, and keeps the repo guard" {
@@ -174,11 +182,8 @@ YAML
 	expect_eq "$(count_matching "$file" '^ +concurrency:')" 0
 }
 
-@test "publish-version-tags: sandbox environment when practice, prod otherwise" {
-	local block
-	block=$(job_block "$RELEASE" publish-version-tags)
-	expect_eq "$(count_matching "$block" "^    environment: \\$\\{\\{ inputs\\.practice && 'sandbox' \\|\\| 'prod' \\}\\}$")" 1
-	expect_eq "$(count_matching "$block" '^    environment:')" 1
+@test "publish-version-tags: practice environment when practice, prod otherwise" {
+	expect_eq "$(yq_job publish-version-tags '.environment')" "\${{ inputs.practice && 'practice' || 'prod' }}"
 }
 
 @test "publish-version-tags: least-privilege permissions, a fixed runner, a timeout and the publicRepo output" {
@@ -322,13 +327,13 @@ YAML
 	expect_eq "$(count_matching "$step" '^        run: rm -rf "\$\{RUNNER_TEMP:\?\}"/dc\.\*$')" 1
 }
 
-@test "role-accounts runs only in jobs with the sandbox or prod environment" {
+@test "role-accounts runs only in jobs with the practice or prod environment" {
 	local job block found=0
 	for job in $(job_ids "$RELEASE"); do
 		block=$(job_block "$RELEASE" "$job")
 		if [[ "$block" == *"publish-image.sh role-accounts"* ]]; then
 			found=$((found + 1))
-			expect_eq "$(count_matching "$block" "^    environment: \\$\\{\\{ inputs\\.practice && 'sandbox' \\|\\| 'prod' \\}\\}$")" 1
+			expect_eq "$job: $(yq_job "$job" '.environment')" "$job: \${{ inputs.practice && 'practice' || 'prod' }}"
 		fi
 	done
 	if ((found == 0)); then
@@ -481,7 +486,7 @@ credential_case() {
 	credential_case "$permissions_message" <<<"$(changed 'contents: read' 'contents: write')"
 	credential_case "$permissions_message" <<<"$(changed "$permissions" '    permissions: write-all')"
 	credential_case "$permissions_message" <<<"$(changed "$permissions" '')"
-	credential_case "j has an environment" <<<"$(changed '    steps:' '    environment: sandbox
+	credential_case "j has an environment" <<<"$(changed '    steps:' '    environment: practice
     steps:')"
 	credential_case "j reads secrets" <<<"$(changed 'echo ' 'echo ${{ secrets.X }} ')"
 	credential_case "j reads secrets" <<<"$(changed 'echo ' 'echo ${{ toJSON(secrets) }} ')"
@@ -552,10 +557,15 @@ $good"
 }
 
 @test "public-image-integ: build's stageTag is the first version tag, in real and practice runs" {
-	local practice stage first
+	local practice stage first repo_name
 	for practice in false true; do
 		: >"$BATS_TEST_TMPDIR/out"
+		repo_name=ascp
+		if [[ "$practice" == true ]]; then
+			repo_name=ascp-practice
+		fi
 		GITHUB_OUTPUT="$BATS_TEST_TMPDIR/out" VERSION=3.1.5 PRACTICE=$practice STAGING_REGISTRY=111122223333.dkr.ecr.us-west-2.amazonaws.com \
+			STAGING_REPO_NAME=$repo_name \
 			GITHUB_RUN_ID=7 GITHUB_RUN_ATTEMPT=1 GITHUB_SHA=0123456789abcdef0123456789abcdef01234567 \
 			bash "$SCRIPTS_DIR/release-tags.sh" >/dev/null
 		GITHUB_OUTPUT="$BATS_TEST_TMPDIR/out" VERSION=3.1.5 PRACTICE=$practice GITHUB_RUN_ID=7 \
@@ -573,7 +583,7 @@ $good"
 	local job=publish-alias-tags
 	expect_eq "$(yq_job $job '.needs | join(" ")')" "build publish-version-tags verify-image public-image-integ"
 	expect_eq "$(yq_job $job '.if')" "github.repository == 'aws/secrets-store-csi-driver-provider-aws'"
-	expect_eq "$(yq_job $job '.environment')" "\${{ inputs.practice && 'sandbox' || 'prod' }}"
+	expect_eq "$(yq_job $job '.environment')" "\${{ inputs.practice && 'practice' || 'prod' }}"
 	expect_eq "$(yq_job $job '.permissions | to_entries | map(.key + ": " + .value) | join(", ")')" \
 		"contents: read, id-token: write"
 	expect_eq "$(yq_job $job '.outputs | to_entries | map(.key + ": " + .value) | join(", ")')" \

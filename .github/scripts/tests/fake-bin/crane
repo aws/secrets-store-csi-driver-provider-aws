@@ -16,7 +16,7 @@
 #   crane copy <staging repo>@<digest> public.ecr.aws/<a>/<b>@<the same digest>
 #   crane manifest public.ecr.aws/<a>/<b>@<digest>
 #   crane tag public.ecr.aws/<a>/<b>@<digest> <tag>
-# with <registry> public.ecr.aws or <account>.dkr.ecr.<region>.amazonaws.com, and <staging repo> <registry>/ascp.
+# with <registry> public.ecr.aws or <account>.dkr.ecr.<region>.amazonaws.com, and <staging repo> <registry>/<name>.
 # These calls must run with DOCKER_CONFIG set to a directory under $RUNNER_TEMP named dc.*: crane reads its logins
 # from there, and an unset one would mean ~/.docker.
 #
@@ -61,7 +61,8 @@ if [[ "${1:-}" == ls && "${DOCKER_CONFIG:-}" != */anonymous-docker-config ]]; th
 fi
 
 readonly REGISTRY_RE='^(public\.ecr\.aws|[0-9]{12}\.dkr\.ecr\.[a-z]{2}(-[a-z]+)+-[0-9]\.amazonaws\.com)$'
-readonly STAGING_RE='^[0-9]{12}\.dkr\.ecr\.[a-z]{2}(-[a-z]+)+-[0-9]\.amazonaws\.com/ascp@sha256:[0-9a-f]{64}$'
+# The staging repo name follows the same rule as the scripts (and fake-bin/aws).
+readonly STAGING_RE='^[0-9]{12}\.dkr\.ecr\.[a-z]{2}(-[a-z]+)+-[0-9]\.amazonaws\.com/[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*@sha256:[0-9a-f]{64}$'
 readonly PUBLIC_TAG_RE='^public\.ecr\.aws/[a-z0-9._-]+/[a-z0-9._-]+:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$'
 readonly PUBLIC_DIGEST_RE='^public\.ecr\.aws/[a-z0-9._-]+/[a-z0-9._-]+@sha256:[0-9a-f]{64}$'
 

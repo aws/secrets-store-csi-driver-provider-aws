@@ -10,7 +10,8 @@ SCRIPT="$SCRIPTS_DIR/publish-image.sh"
 STAGING_ACCOUNT=111122223333
 PUBLISH_ACCOUNT=444455556666
 STAGING_REGISTRY=$STAGING_ACCOUNT.dkr.ecr.us-west-2.amazonaws.com
-STAGING_REPO=$STAGING_REGISTRY/ascp
+# The practice staging repo. setup starts every test on it; real_run switches to the real one, ascp.
+PRACTICE_STAGING_REPO=$STAGING_REGISTRY/ascp-practice
 PROD=public.ecr.aws/aws-secrets-manager/secrets-store-csi-driver-provider-aws
 SANDBOX=public.ecr.aws/example-sandbox/secrets-store-csi-driver-provider-aws
 PULL_ARN=arn:aws:iam::$STAGING_ACCOUNT:role/ExamplePullRole
@@ -42,6 +43,7 @@ setup() {
 	export DIGEST="sha256:$(digest_of "$GOOD_INDEX")"
 
 	export PRACTICE=true PUBLIC_REPO=$SANDBOX VERSION_TAGS="rehearsal-7 rehearsal-7-linux-amd64 rehearsal-7-linux-arm64"
+	STAGING_REPO=$PRACTICE_STAGING_REPO
 	export IMAGE_REPO=$STAGING_REPO STAGING_PULL_ROLE_ARN=$PULL_ARN PUBLISH_ROLE_ARN=$PUBLISH_ARN
 	# A short deadline, so a test that breaks a public read fails in seconds instead of retrying for minutes.
 	export AWS_RETRY_MODE=standard AWS_MAX_ATTEMPTS=5 REGISTRY_RETRY_SCALE=0 REGISTRY_DEADLINE=20
@@ -86,6 +88,8 @@ tags() { echo "$VERSION_TAGS"; }
 real_run() {
 	export PRACTICE=false PUBLIC_REPO=$PROD VERSION_TAGS="3.1.5 3.1.5-linux-amd64 3.1.5-linux-arm64"
 	export STAGING_PULL_ROLE_ARN=arn:aws:iam::$STAGING_ACCOUNT:role/ExampleProdPullRole
+	STAGING_REPO=$STAGING_REGISTRY/ascp
+	export IMAGE_REPO=$STAGING_REPO
 }
 
 # --- fake aws replies --------------------------------------------------------------------------------------------
@@ -123,16 +127,16 @@ tag_route() { crane_route "digest:$1" "$2"; }
 
 # staging_tags <tag>... : the staging repo's describe-images by DIGEST finds these tags on it.
 staging_tags() {
-	aws_reply staging-digest "$(jq -n --arg d "$DIGEST" --arg a "$STAGING_ACCOUNT" '
-		{imageDetails: [{registryId: $a, repositoryName: "ascp", imageDigest: $d, imageTags: $ARGS.positional,
+	aws_reply staging-digest "$(jq -n --arg d "$DIGEST" --arg a "$STAGING_ACCOUNT" --arg r "${IMAGE_REPO##*/}" '
+		{imageDetails: [{registryId: $a, repositoryName: $r, imageDigest: $d, imageTags: $ARGS.positional,
 			imageManifestMediaType: "application/vnd.oci.image.index.v1+json"}]}' --args "$@")"
 	aws_route "describe-images:imageDigest=$DIGEST" staging-digest
 }
 
 # The staging image has no tags at all. Real ECR then leaves imageTags out of the reply rather than sending [].
 staging_untagged() {
-	aws_reply staging-digest "$(jq -n --arg d "$DIGEST" --arg a "$STAGING_ACCOUNT" '
-		{imageDetails: [{registryId: $a, repositoryName: "ascp", imageDigest: $d,
+	aws_reply staging-digest "$(jq -n --arg d "$DIGEST" --arg a "$STAGING_ACCOUNT" --arg r "${IMAGE_REPO##*/}" '
+		{imageDetails: [{registryId: $a, repositoryName: $r, imageDigest: $d,
 			imageManifestMediaType: "application/vnd.oci.image.index.v1+json"}]}')"
 	aws_route "describe-images:imageDigest=$DIGEST" staging-digest
 }
@@ -499,6 +503,9 @@ crane digest $SANDBOX:rehearsal-7
 crane copy $SANDBOX@$DIGEST
 crane manifest $SANDBOX@$DIGEST"
 	expect_eq "$(grep '^copy ' "$FAKE_DIR/crane.calls")" "copy $STAGING_REPO@$DIGEST $SANDBOX@$DIGEST"
+	# The image details come from the practice staging repo, not the real one.
+	expect_eq "$(grep -c -- "^describe-images --registry-id $STAGING_ACCOUNT --repository-name ascp-practice " \
+		"$FAKE_DIR/aws.calls")" 1
 	expect_reads_anonymous
 }
 
@@ -511,6 +518,8 @@ crane manifest $SANDBOX@$DIGEST"
 	has_line "✔ $STAGING_REPO@$DIGEST carries 3.1.5-testing and has no tags of the other mode"
 	has_line "✔ both images are labelled $LABEL=real"
 	expect_eq "$(grep '^copy ' "$FAKE_DIR/crane.calls")" "copy $STAGING_REPO@$DIGEST $PROD@$DIGEST"
+	expect_eq "$(grep -c -- "^describe-images --registry-id $STAGING_ACCOUNT --repository-name ascp " \
+		"$FAKE_DIR/aws.calls")" 1
 	expect_eq "$(crane_writes)" "copy"
 	expect_clean
 }
@@ -891,6 +900,35 @@ tag rehearsal-7-linux-amd64"
 	has_line "✘ the pull role and the staging repo are in different accounts"
 	lacks_text "$PUBLISH_ACCOUNT"
 	lacks_text "$STAGING_ACCOUNT"
+	expect_eq "$(count_lines "$FAKE_DIR/order.log")" 0
+}
+
+@test "copy: a practice run from the real staging repo, or a real run from another repo, is refused before any call" {
+	good_routes
+	export IMAGE_REPO=$STAGING_REGISTRY/ascp
+	publish copy-image
+	expect_status 1
+	has_line "✘ a practice run must not use the real staging repo ascp"
+
+	local practice_repo=$STAGING_REPO
+	real_run
+	export IMAGE_REPO=$practice_repo
+	publish copy-image
+	expect_status 1
+	has_line "✘ a real run must use the staging repo ascp, not ascp-practice"
+	expect_eq "$(count_lines "$FAKE_DIR/order.log")" 0
+}
+
+@test "copy: IMAGE_REPO look-alikes are refused before any call" {
+	local bad
+	good_routes
+	for bad in "$STAGING_REGISTRY/ascp/x" "$STAGING_REGISTRY/Ascp" "$STAGING_REGISTRY/" "$STAGING_REGISTRY" \
+		"x$STAGING_REPO" "public.ecr.aws/ascp/ascp" "$STAGING_REPO"$'\n'; do
+		export IMAGE_REPO=$bad
+		publish copy-image
+		expect_status 1
+		has_line "✘ IMAGE_REPO $(printf '%q' "$bad") is not <account>.dkr.ecr.<region>.amazonaws.com/<name>"
+	done
 	expect_eq "$(count_lines "$FAKE_DIR/order.log")" 0
 }
 

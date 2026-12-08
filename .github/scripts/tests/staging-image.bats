@@ -8,10 +8,13 @@ load test_helper
 SCRIPT="$SCRIPTS_DIR/staging-image.sh"
 ACCOUNT=123456789012
 REGISTRY=$ACCOUNT.dkr.ecr.us-west-2.amazonaws.com
-REPO=$REGISTRY/ascp
+# The tests default to a practice run, so to the practice repo; a real run uses the real staging repo, ascp.
+REPO_NAME=ascp-practice
+REPO=$REGISTRY/$REPO_NAME
+RELEASE_REPO=$REGISTRY/ascp
 OCI_INDEX=application/vnd.oci.image.index.v1+json
 TIMEOUTS="--output json --cli-read-timeout 30 --cli-connect-timeout 10"
-ECR_ARGS="--registry-id $ACCOUNT --repository-name ascp --region us-west-2"
+ECR_ARGS="--registry-id $ACCOUNT --repository-name $REPO_NAME --region us-west-2"
 
 setup() {
 	common_setup
@@ -72,8 +75,8 @@ aws_error() {
 describe_reply() {
 	local name=$1 digest=$2
 	shift 2
-	aws_reply "$name" "$(jq -n --arg d "$digest" --arg a "$ACCOUNT" '
-		{imageDetails: [{registryId: $a, repositoryName: "ascp", imageDigest: $d,
+	aws_reply "$name" "$(jq -n --arg d "$digest" --arg a "$ACCOUNT" --arg r "${IMAGE_REPO##*/}" '
+		{imageDetails: [{registryId: $a, repositoryName: $r, imageDigest: $d,
 			imageTags: $ARGS.positional, imageSizeInBytes: 18003485, imagePushedAt: "2026-10-16T10:00:00-07:00",
 			imageManifestMediaType: "application/vnd.oci.image.index.v1+json"}]}' --args "$@")"
 }
@@ -81,8 +84,9 @@ describe_reply() {
 # manifest_reply <name> <manifest file> [media type] : batch-get-image returns these exact bytes.
 manifest_reply() {
 	local name=$1 file=$2 type=${3:-$OCI_INDEX}
-	aws_reply "$name" "$(jq -n --rawfile m "$file" --arg d "$DIGEST" --arg a "$ACCOUNT" --arg t "$type" '
-		{images: [{registryId: $a, repositoryName: "ascp", imageId: {imageDigest: $d}, imageManifest: $m,
+	aws_reply "$name" "$(jq -n --rawfile m "$file" --arg d "$DIGEST" --arg a "$ACCOUNT" --arg t "$type" \
+		--arg r "${IMAGE_REPO##*/}" '
+		{images: [{registryId: $a, repositoryName: $r, imageId: {imageDigest: $d}, imageManifest: $m,
 			imageManifestMediaType: $t}], failures: []}')"
 }
 
@@ -192,6 +196,53 @@ go_output() {
 	expect_eq "$(cat "$FAKE_DIR/aws.calls")" \
 		"batch-get-image $ECR_ARGS --image-ids imageDigest=$DIGEST $TIMEOUTS | retry=standard,5
 describe-images $ECR_ARGS --image-ids imageDigest=$DIGEST $TIMEOUTS | retry=standard,5"
+}
+
+@test "check-build: a real run reads the real staging repo" {
+	export PRACTICE=false TESTING_TAG=3.1.4-testing IMAGE_REPO=$RELEASE_REPO
+	good_build_routes
+	staging check-build
+	expect_status 0
+	expect_eq "$(cat "$GITHUB_OUTPUT")" "digest=$DIGEST"
+	expect_eq "$(grep -c -- "--repository-name ascp --region" "$FAKE_DIR/aws.calls")" 2
+}
+
+@test "check-build: a practice run on the real staging repo, or a real run on another repo, fails before any AWS call" {
+	export IMAGE_REPO=$RELEASE_REPO
+	staging check-build
+	expect_status 1
+	has_line "✘ a practice run must not use the real staging repo ascp"
+
+	export PRACTICE=false TESTING_TAG=3.1.4-testing IMAGE_REPO=$REPO
+	staging check-build
+	expect_status 1
+	has_line "✘ a real run must use the staging repo ascp, not $REPO_NAME"
+	expect_eq "$(count_lines "$FAKE_DIR/aws.calls")" 0
+}
+
+@test "check-build: a real run refuses names close to ascp before any AWS call" {
+	local name
+	export PRACTICE=false TESTING_TAG=3.1.4-testing
+	for name in ascp-x xascp ascp2 ascp.x; do
+		export IMAGE_REPO=$REGISTRY/$name
+		staging check-build
+		expect_status 1
+		has_line "✘ a real run must use the staging repo ascp, not $name"
+	done
+	expect_eq "$(count_lines "$FAKE_DIR/aws.calls")" 0
+}
+
+@test "login and logout take either staging repo" {
+	local repo
+	echo fake-ecr-password >"$FAKE_DIR/aws/password.out"
+	aws_route get-login-password password
+	for repo in "$REPO" "$RELEASE_REPO"; do
+		IMAGE_REPO=$repo staging login
+		expect_status 0
+		has_line "✔ logged in to $REGISTRY"
+		IMAGE_REPO=$repo staging logout
+		expect_status 0
+	done
 }
 
 @test "check-build: manifest bytes that don't hash to the digest fail" {
@@ -310,7 +361,7 @@ describe-images $ECR_ARGS --image-ids imageDigest=$DIGEST $TIMEOUTS | retry=stan
 
 @test "check-build: in a real run, a testing tag other than VERSION-testing fails before any AWS call" {
 	local bad
-	export PRACTICE=false
+	export PRACTICE=false IMAGE_REPO=$RELEASE_REPO
 	for bad in 3.1.5-testing rehearsal-7-testing 3.1.4; do
 		export TESTING_TAG=$bad
 		staging check-build
@@ -382,13 +433,13 @@ describe-images $ECR_ARGS --image-ids imageDigest=$DIGEST $TIMEOUTS | retry=stan
 	expect_status 1
 	has_line "✘ practice run, but $DIGEST already has the release tag 3.1.4"
 	# The fix removes this run's practice tag, never the release tag.
-	has_line "  aws ecr batch-delete-image --registry-id $ACCOUNT --repository-name ascp --region us-west-2 --image-ids imageTag=rehearsal-7-testing"
+	has_line "  aws ecr batch-delete-image --registry-id $ACCOUNT --repository-name $REPO_NAME --region us-west-2 --image-ids imageTag=rehearsal-7-testing"
 	lacks_text "imageTag=3.1.4"
 	expect_eq "$(cat "$GITHUB_OUTPUT")" ""
 }
 
 @test "separation: a real build whose digest has a practice tag fails" {
-	export PRACTICE=false TESTING_TAG=3.1.4-testing
+	export PRACTICE=false TESTING_TAG=3.1.4-testing IMAGE_REPO=$RELEASE_REPO
 	good_build_routes
 	describe_reply digest-tags "$DIGEST" 3.1.4-testing rehearsal-9-testing
 	staging check-build
@@ -412,12 +463,13 @@ describe-images $ECR_ARGS --image-ids imageDigest=$DIGEST $TIMEOUTS | retry=stan
 @test "every AWS command refuses IMAGE_REPO look-alikes" {
 	local bad command
 	for command in login check-build; do
-		for bad in "$REGISTRY/ascp2" "$REGISTRY/other" "$REGISTRY/ascp/x" "$REGISTRY" "x$REPO" \
-			"$ACCOUNT.dkr.ecr.us-west-2.amazonaws.com.evil.example/ascp" "public.ecr.aws/ascp/ascp" "$REPO"$'\n'; do
+		for bad in "$REGISTRY/ascp/x" "$REGISTRY/Ascp" "$REGISTRY/-ascp" "$REGISTRY/ascp-" "$REGISTRY/" "$REGISTRY" \
+			"x$REPO" "$ACCOUNT.dkr.ecr.us-west-2.amazonaws.com.evil.example/ascp" "public.ecr.aws/ascp/ascp" \
+			"$REPO"$'\n'; do
 			export IMAGE_REPO=$bad
 			staging "$command"
 			expect_status 1
-			has_line "✘ IMAGE_REPO $(printf '%q' "$bad") is not <account>.dkr.ecr.<region>.amazonaws.com/ascp"
+			has_line "✘ IMAGE_REPO $(printf '%q' "$bad") is not <account>.dkr.ecr.<region>.amazonaws.com/<name>"
 		done
 	done
 	expect_eq "$(count_lines "$FAKE_DIR/aws.calls")" 0

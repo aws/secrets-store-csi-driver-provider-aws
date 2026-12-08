@@ -14,7 +14,7 @@ setup() {
 	export GITHUB_OUTPUT="$BATS_TEST_TMPDIR/github_output"
 	: >"$GITHUB_OUTPUT"
 	export VERSION=3.1.5 PRACTICE=true STAGING_REGISTRY=$REGISTRY GITHUB_RUN_ID=987654321 GITHUB_RUN_ATTEMPT=2
-	export GITHUB_SHA=$SHA
+	export GITHUB_SHA=$SHA STAGING_REPO_NAME=ascp-practice
 }
 
 run_tags() {
@@ -32,7 +32,7 @@ refuses() {
 @test "practice run: rehearsal tags, labels with mode practice" {
 	run_tags
 	expect_status 0
-	expect_eq "$(cat "$GITHUB_OUTPUT")" "imageRepo=$REGISTRY/ascp
+	expect_eq "$(cat "$GITHUB_OUTPUT")" "imageRepo=$REGISTRY/ascp-practice
 region=us-west-2
 accountId=123456789012
 testingTag=rehearsal-987654321-testing
@@ -47,7 +47,7 @@ RELEASE_TAGS_EOF"
 }
 
 @test "real run: version tags, labels with mode real" {
-	export PRACTICE=false
+	export PRACTICE=false STAGING_REPO_NAME=ascp
 	run_tags
 	expect_status 0
 	expect_eq "$(cat "$GITHUB_OUTPUT")" "imageRepo=$REGISTRY/ascp
@@ -125,9 +125,60 @@ RELEASE_TAGS_EOF"
 	done
 }
 
+@test "a practice run on the real staging repo, or a real run on another repo, is refused" {
+	export STAGING_REPO_NAME=ascp
+	refuses "✘ a practice run must not use the real staging repo ascp"
+	export PRACTICE=false STAGING_REPO_NAME=ascp-practice
+	refuses "✘ a real run must use the staging repo ascp, not ascp-practice"
+}
+
+@test "a real run refuses names close to ascp" {
+	local name
+	export PRACTICE=false
+	for name in ascp-x xascp ascp2 ascp.x a.scp; do
+		export STAGING_REPO_NAME=$name
+		refuses "✘ a real run must use the staging repo ascp, not $name"
+	done
+}
+
+@test "repo name look-alikes are refused" {
+	local bad
+	for bad in ascp/x Ascp -ascp ascp- "ascp practice" ascp@x ascp:x "ascp"$'\n' ascp.-x ascp___x ascp..x; do
+		export STAGING_REPO_NAME=$bad
+		refuses "✘ STAGING_REPO_NAME $(printf '%q' "$bad") is not a repo name (lowercase letters, digits, . _ -; no /)"
+	done
+}
+
+@test "a practice run takes any ECR name without a /, but not a one-letter name" {
+	local name
+	for name in ascp--practice ascp__practice a.b-c_d ab; do
+		: >"$GITHUB_OUTPUT"
+		export STAGING_REPO_NAME=$name
+		run_tags
+		expect_status 0
+		has_line "  image repo:  $REGISTRY/$name"
+	done
+	: >"$GITHUB_OUTPUT"
+	export STAGING_REPO_NAME=a
+	refuses "✘ STAGING_REPO_NAME must be at least 2 characters"
+}
+
+@test "a staging repo address longer than 255 characters is refused" {
+	local name
+	# A name that makes <registry>/<name> exactly 255 characters passes; one more character is refused.
+	name=$(printf 'a%.0s' $(seq $((255 - ${#REGISTRY} - 1))))
+	export STAGING_REPO_NAME=$name
+	run_tags
+	expect_status 0
+	has_line "  image repo:  $REGISTRY/$name"
+	: >"$GITHUB_OUTPUT"
+	export STAGING_REPO_NAME=${name}a
+	refuses "✘ the staging repo address is longer than 255 characters"
+}
+
 @test "every unset or empty input is refused by name" {
 	local name
-	for name in VERSION PRACTICE STAGING_REGISTRY GITHUB_RUN_ID GITHUB_RUN_ATTEMPT GITHUB_SHA; do
+	for name in VERSION PRACTICE STAGING_REGISTRY STAGING_REPO_NAME GITHUB_RUN_ID GITHUB_RUN_ATTEMPT GITHUB_SHA; do
 		setup
 		unset "$name"
 		refuses "✘ $name is not set"
