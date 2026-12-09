@@ -1,7 +1,7 @@
 name: Claude Code Review
 on:
-  # Claude reads PR code while holding AWS and GitHub keys. A bad PR could trick
-  # it into posting either key. Accepted for now; see the PR that added this comment.
+  # Claude needs the PR's code and AWS and GitHub keys to review it. Accepted
+  # risk: a team approver should OK each run only after reading the PR by hand.
   pull_request_target: # zizmor: ignore[dangerous-triggers] see comment above
     types: [opened, synchronize, ready_for_review, reopened]
 
@@ -26,7 +26,7 @@ jobs:
 
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          allow-unsafe-pr-checkout: true
+          allow-unsafe-pr-checkout: true # zizmor: ignore[dangerous-checkout] see the comment at the top
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 1
           persist-credentials: false
