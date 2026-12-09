@@ -87,9 +87,8 @@ jobs:
 
       - name: Setup eksctl
         # Not a `uses:` step, so Dependabot won't bump this. Update it by hand.
-        # Bumping it also changes the Kubernetes version the tests create.
         env:
-          EKSCTL_VERSION: v0.230.0
+          EKSCTL_VERSION: v0.233.0
         run: |
           ARCH=${{ matrix.arch }}
           PLATFORM=$(uname -s)_$ARCH
