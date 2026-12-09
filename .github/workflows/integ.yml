@@ -70,7 +70,7 @@ jobs:
       imageTag: ${{ matrix.arch == 'amd64' && inputs.imageTagAmd64 || inputs.imageTagArm64 }}
     steps:
       - name: Harden Runner
-        uses: step-security/harden-runner@v2.19.4
+        uses: step-security/harden-runner@v2.24.0
         with:
           egress-policy: audit
 
@@ -78,7 +78,7 @@ jobs:
         uses: azure/setup-kubectl@v5
 
       - name: Setup Helm
-        uses: azure/setup-helm@v5
+        uses: azure/setup-helm@v5.1.0
 
       - name: Setup eksctl
         run: |
@@ -97,7 +97,7 @@ jobs:
       - run: eksctl version
 
       - name: Setup Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: "3"
 
@@ -106,12 +106,12 @@ jobs:
 
       - name: Setup Bats and bats libs
         id: setup-bats
-        uses: bats-core/bats-action@4.0.0
+        uses: bats-core/bats-action@4.1.0
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       # Checks every image input (in every cell) and sets PRIVTAG, before any AWS login or cluster.
       - name: Resolve image
