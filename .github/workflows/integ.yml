@@ -19,10 +19,15 @@ on:
         type: string
         default: latest
       imageDigest:
-        description: 'Image index digest (sha256:...). When set, the tests pull this exact image. The tag inputs stay as a readable label.'
+        description: 'Image index digest (sha256:...). When set, the tests pull this exact image. The tag inputs stay as a readable label. Required when requireDigest is true.'
         required: false
         type: string
         default: ''
+      requireDigest:
+        description: 'Fail if imageDigest is empty. The release sets this.'
+        required: false
+        type: boolean
+        default: false
     secrets:
       ROLE_ARN:
         description: 'IAM role the integration tests assume'
@@ -122,6 +127,7 @@ jobs:
           TAG_ARM64: ${{ inputs.imageTagArm64 }}
           IMAGE_TAG: ${{ env.imageTag }}
           IMAGE_DIGEST: ${{ inputs.imageDigest }}
+          REQUIRE_DIGEST: ${{ inputs.requireDigest }}
 
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v6
