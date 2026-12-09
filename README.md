@@ -95,7 +95,7 @@ eksctl utils associate-iam-oidc-provider --region="$REGION" --cluster="$CLUSTERN
 ```shell
 eksctl create iamserviceaccount --name nginx-irsa-deployment-sa --region="$REGION" --cluster "$CLUSTERNAME" --attach-policy-arn "$POLICY_ARN" --approve --override-existing-serviceaccounts
 ```
-For a private cluster, ensure that the VPC the cluster is in has an AWS STS endpoint. For more information, see [Interface VPC endpoints](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_interface_vpc_endpoints.html) in the AWS IAM User Guide.
+For private clusters, use the [STS interface VPC endpoint](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_interface_vpc_endpoints.html) (`com.amazonaws.<region>.sts`) or, with FIPS enabled, the [STS FIPS endpoint](#use-fips-endpoints).
 
 3. Create the SecretProviderClass which tells the AWS provider which secrets are to be mounted in the pod. The ExampleSecretProviderClass-IRSA.yaml in the [examples](./examples) directory will mount "MySecret" created above:
 ```shell
@@ -418,9 +418,9 @@ Once the image is in your repo you can install it into your cluster from your re
 envsubst < deployment/private-installer.yaml | kubectl apply -f -
 ```
 
-### Configure the Underlying Secrets Manager Client to Use FIPS Endpoint
+### Use FIPS endpoints
 
-If you use Helm chart to install the provider, append the `--set useFipsEndpoint=true` flag on the install step. Your install command would be something like
+With Helm, `--set useFipsEndpoint=true` sets `AWS_USE_FIPS_ENDPOINT=true` on the provider. This enables [FIPS endpoints](https://aws.amazon.com/compliance/fips/) for Secrets Manager, SSM Parameter Store, and STS in supported Regions.
 
 ```shell
 helm repo add aws-secrets-manager https://aws.github.io/secrets-store-csi-driver-provider-aws
