@@ -16,7 +16,7 @@ jobs:
     name: Build Docker Image
     if: |
       github.event_name != 'pull_request_target' ||
-      contains(github.event.pull_request.labels.*.name, 'safe-to-test')
+      github.event.label.name == 'safe-to-test'
     permissions:
       contents: read
       packages: write
@@ -76,7 +76,7 @@ jobs:
     name: Integration Tests
     if: |
       github.event_name != 'pull_request_target' ||
-      contains(github.event.pull_request.labels.*.name, 'safe-to-test')
+      github.event.label.name == 'safe-to-test'
     needs: build-docker
     uses: $/.github/workflows/integ.yml
     with:
