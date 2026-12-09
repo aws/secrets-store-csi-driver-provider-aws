@@ -268,6 +268,7 @@ jobs:
       imageTagAmd64: ${{ needs.build.outputs.testingTag }}
       imageTagArm64: ${{ needs.build.outputs.testingTag }}
       imageDigest: ${{ needs.build.outputs.digest }}
+      requireDigest: true
     secrets:
       ROLE_ARN: ${{ secrets.ROLE_ARN }}
       POD_IDENTITY_ROLE_ARN: ${{ secrets.POD_IDENTITY_ROLE_ARN }}
@@ -480,6 +481,7 @@ jobs:
       imageTagAmd64: ${{ needs.build.outputs.stageTag }}
       imageTagArm64: ${{ needs.build.outputs.stageTag }}
       imageDigest: ${{ needs.build.outputs.digest }}
+      requireDigest: true
     # By name, never `secrets: inherit`, the same as the integ job.
     secrets:
       ROLE_ARN: ${{ secrets.ROLE_ARN }}
