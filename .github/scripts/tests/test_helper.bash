@@ -195,7 +195,7 @@ expect_results() {
 		"✔ $version is a valid version"
 		"✔ Makefile, Chart.yaml and values.yaml all say $version"
 		"✔ no git tag $version yet"
-		"✔ $version is not on ECR Public and is higher than the current release (3.2.0)"
+		"✔ $version is not on ECR Public (current release: 3.2.0)"
 	)
 	if [[ "${PRACTICE:-}" == true ]]; then
 		ok_lines[3]="– skipped: practice run"

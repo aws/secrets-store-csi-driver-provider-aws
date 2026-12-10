@@ -13,7 +13,8 @@
 # All three version tags point at the same multi-arch index; the -linux-* names are not per-arch images. No "v"
 # prefix and no X.Y tag, matching every earlier release. A practice run never names a bare X.Y.Z or an unprefixed
 # alias, so it can't move a tag customers use. A real run always names latest and <major>, so it relies on
-# validate-release-version.sh having already refused a VERSION that is not higher than the newest one on ECR Public.
+# publish-image.sh check-fresh, run just before the aliases move, refusing when a release higher than VERSION is
+# published.
 #
 # Inputs (environment): VERSION, PRACTICE (true or false), GITHUB_RUN_ID, GITHUB_OUTPUT. No network. Bash 3.2
 # compatible.

@@ -5,8 +5,7 @@
 #   1. VERSION is X.Y.Z
 #   2. Makefile, Chart.yaml and values.yaml all say VERSION
 #   3. no git tag VERSION exists yet
-#   4. VERSION (and its -linux-amd64 / -linux-arm64 tags) is not on ECR Public yet and is higher than the newest
-#      version there
+#   4. VERSION (and its -linux-amd64 / -linux-arm64 tags) is not on ECR Public yet
 #
 # Every check runs and prints one line (✔, ✘ or – skipped). If any check failed, it prints the number of
 # problems and exits 1. It uses no AWS credentials: crane lists the ECR Public tags, anonymously on the CI runner.
@@ -267,15 +266,15 @@ check_registry() {
 			found="$found${found:+, }$tag"
 		fi
 	done
+	# A VERSION lower than the newest release passes here. Its version tags get published, then publish-alias-tags
+	# stops at check-fresh, so latest and <major> never move backwards.
 	newest=$(grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' <<<"$tags" | sort -V | tail -n 1 || true)
 	if [[ -n "$found" ]]; then
 		fail "already on ECR Public: $found"
 	elif [[ -z "$newest" ]]; then
 		fail "no X.Y.Z tags on ECR Public"
-	elif [[ "$(printf '%s\n%s\n' "$newest" "$VERSION" | sort -V | tail -n 1)" != "$VERSION" ]]; then
-		fail "$VERSION is not higher than the current release ($newest)"
 	else
-		ok "$VERSION is not on ECR Public and is higher than the current release ($newest)"
+		ok "$VERSION is not on ECR Public (current release: $newest)"
 	fi
 }
 

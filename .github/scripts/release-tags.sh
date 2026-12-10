@@ -2,6 +2,7 @@
 #
 # Works out the image names, build args and labels for one Release run and writes them to $GITHUB_OUTPUT:
 #   imageRepo   <registry>/<repo name>: the real staging repo in a real run, the practice one in a practice run
+#   registry    the registry host, checked (publish-version-tags allows only it through harden-runner)
 #   region      the registry's region
 #   accountId   the registry's account
 #   testingTag  the tag the build pushes: <version>-testing, or rehearsal-<run id>-testing in a practice run
@@ -78,6 +79,7 @@ $LABEL_PREFIX.mode=$mode"
 # Every value was checked above or comes from the runner, so none can contain a newline or the delimiter.
 {
 	echo "imageRepo=$image_repo"
+	echo "registry=$STAGING_REGISTRY"
 	echo "region=$region"
 	echo "accountId=$account_id"
 	echo "testingTag=$testing_tag"

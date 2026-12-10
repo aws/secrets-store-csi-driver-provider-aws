@@ -175,16 +175,50 @@ YAML
 	expect_eq "$(count_matching "$block" '^    if:')" 1
 }
 
-@test "publish-version-tags: one release at a time, under the workflow's release-image group" {
-	local file
-	file=$(cat "$RELEASE")
-	expect_eq "$(count_matching "$file" '^concurrency:$')" 1
-	expect_eq "$(count_matching "$file" '^  group: release-image$')" 1
-	expect_eq "$(count_matching "$file" '^  cancel-in-progress: false$')" 1
+@test "publish-version-tags: one real and one practice release at a time, under the release-image-real and release-image-practice groups" {
+	# yq keeps only the last of two same-named keys, so count the line too.
+	expect_eq "$(count_matching "$(cat "$RELEASE")" '^concurrency:$')" 1
+	# One group per mode: a real run waiting for approval doesn't hold up practice runs.
+	expect_eq "$(yq '.concurrency.group' "$RELEASE")" "release-image-\${{ inputs.practice && 'practice' || 'real' }}"
+	expect_eq "$(yq '.concurrency["cancel-in-progress"]' "$RELEASE")" false
 	# Without it, a new run would cancel a run that is still waiting in the group.
-	expect_eq "$(count_matching "$file" '^  queue: max$')" 1
+	expect_eq "$(yq '.concurrency.queue' "$RELEASE")" max
 	# A job-level group would let that job run beside another release.
-	expect_eq "$(count_matching "$file" '^ +concurrency:')" 0
+	expect_eq "$(yq '[.jobs[] | select(has("concurrency"))] | length' "$RELEASE")" 0
+}
+
+@test "every job with id-token: write blocks egress, or calls integ.yml" {
+	local job jobs
+	jobs=$(yq '[.jobs | to_entries[] | select(.value.permissions["id-token"] == "write") | .key] | join(" ")' "$RELEASE")
+	expect_eq "$jobs" "build integ publish-version-tags public-image-integ publish-alias-tags"
+	for job in build publish-version-tags publish-alias-tags; do
+		expect_eq "$(yq_job $job '.steps[0].uses | sub("@.*", "")')" step-security/harden-runner
+		expect_eq "$(yq_job $job '.steps[0].with["egress-policy"]')" block
+	done
+	for job in integ public-image-integ; do
+		expect_eq "$(yq_job $job '.uses')" '$/.github/workflows/integ.yml'
+	done
+}
+
+@test "the blocking jobs allow only exact hosts on 443, apart from GitHub's own OIDC token hosts" {
+	local job endpoints staging
+	for job in build publish-version-tags publish-alias-tags; do
+		# The staging registry comes from this run's environment (through build), so no account ID is in the code.
+		# publish-alias-tags reads only ECR Public.
+		case $job in
+		build) staging='${{ vars.STAGING_REGISTRY }}:443' ;;
+		publish-version-tags) staging='${{ needs.build.outputs.stagingRegistry }}:443' ;;
+		*) staging='' ;;
+		esac
+		# One entry per line. An expression has spaces inside its braces, so it is matched whole.
+		endpoints=$(yq_job $job '.steps[0].with["allowed-endpoints"]' | grep -oE '\$\{\{[^}]*\}\}:443|[^ ]+')
+		expect_eq "$(printf '%s\n' "$endpoints" | grep -cxF -- "${staging:-<none>}" || true)" "$([[ -n $staging ]] && echo 1 || echo 0)"
+		# Anything left after dropping exact host:443 entries, the one wildcard and the staging registry is wrong.
+		expect_eq "$(printf '%s\n' "$endpoints" | grep -vxE '[a-z0-9.-]+:443' |
+			grep -vxF -e '*.actions.githubusercontent.com:443' -e "${staging:-<none>}" || true)" ""
+		expect_eq "$(count_matching "$endpoints" 'dkr\.ecr|[0-9]{12}')" 0
+	done
+	expect_eq "$(yq_job build '.outputs.stagingRegistry')" '${{ steps.tags.outputs.registry }}'
 }
 
 @test "publish-version-tags: practice environment when practice, prod otherwise" {

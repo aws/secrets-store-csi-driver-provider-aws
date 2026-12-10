@@ -33,6 +33,7 @@ refuses() {
 	run_tags
 	expect_status 0
 	expect_eq "$(cat "$GITHUB_OUTPUT")" "imageRepo=$REGISTRY/ascp-practice
+registry=$REGISTRY
 region=us-west-2
 accountId=123456789012
 testingTag=rehearsal-987654321-testing
@@ -51,6 +52,7 @@ RELEASE_TAGS_EOF"
 	run_tags
 	expect_status 0
 	expect_eq "$(cat "$GITHUB_OUTPUT")" "imageRepo=$REGISTRY/ascp
+registry=$REGISTRY
 region=us-west-2
 accountId=123456789012
 testingTag=3.1.5-testing
@@ -102,6 +104,7 @@ RELEASE_TAGS_EOF"
 	export STAGING_REGISTRY=111122223333.dkr.ecr.ap-southeast-1.amazonaws.com
 	run_tags
 	expect_status 0
+	grep -qx 'registry=111122223333.dkr.ecr.ap-southeast-1.amazonaws.com' "$GITHUB_OUTPUT"
 	grep -qx 'region=ap-southeast-1' "$GITHUB_OUTPUT"
 	grep -qx 'accountId=111122223333' "$GITHUB_OUTPUT"
 }
