@@ -81,7 +81,7 @@ good_release() {
 ✔ 3.2.1 is a valid version
 ✔ Makefile, Chart.yaml and values.yaml all say 3.2.1
 ✔ no git tag 3.2.1 yet
-✔ 3.2.1 is not on ECR Public and is higher than the current release (3.2.0)
+✔ 3.2.1 is not on ECR Public (current release: 3.2.0)
 → all checks passed"
 	expect_eq "$(cat "$FAKE_DIR/crane.calls")" "ls $PUBLIC_REPO"
 }
@@ -297,31 +297,25 @@ good_release() {
 	done
 }
 
-@test "a version lower than the current release is refused" {
+@test "a version lower than the current release passes" {
+	# Only the alias step refuses a lower version (publish-image.sh check-fresh), so latest can't move backwards.
 	good_release 3.1.9
 	run_check
-	expect_status 1
-	expect_results ok ok ok ok "✘ 3.1.9 is not higher than the current release (3.2.0)"
+	expect_status 0
+	expect_results ok ok ok ok ok
 }
 
-@test "versions compare numerically, not alphabetically" {
-	local case new current
+@test "the current release shown is the highest X.Y.Z, compared numerically" {
+	local case current
 	for case in "3.1.10 3.1.9" "3.10.0 3.9.99" "10.0.0 9.99.99"; do
-		read -r new current <<<"$case"
+		read -r current _ <<<"$case"
 		common_setup
-		good_release "$new"
-		crane_tags 1.0.0 "$current" 3.1.2 latest
+		good_release 4.0.0
+		crane_tags 1.0.0 $case 3.1.2 latest
 		run_check
 		expect_status 0
-		has_line "✔ $new is not on ECR Public and is higher than the current release ($current)"
+		has_line "✔ 4.0.0 is not on ECR Public (current release: $current)"
 	done
-
-	common_setup
-	good_release 3.1.9
-	crane_tags 3.1.10 3.1.2
-	run_check
-	expect_status 1
-	expect_results ok ok ok ok "✘ 3.1.9 is not higher than the current release (3.1.10)"
 }
 
 @test "no X.Y.Z tags on ECR Public is refused" {

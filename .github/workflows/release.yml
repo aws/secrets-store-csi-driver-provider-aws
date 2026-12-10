@@ -1,17 +1,62 @@
 name: Release
 
-# Builds the image once (linux/amd64 + linux/arm64), pushes it to the private staging repo, and runs the
-# integration tests on that exact digest. Nothing is published to ECR Public.
+# Builds the image once (linux/amd64 + linux/arm64), pushes it to the private staging repo, runs the integration
+# tests on that exact digest, then copies that same digest to ECR Public with no tag, signs it with cosign and only
+# then points the three version tags at it, checks anonymously, with no AWS credentials, that each of them serves
+# it, runs the integration tests again on the public image, points the six alias tags at it, latest last, checks
+# anonymously that each alias serves it and that the signature verifies, and finally, in a real run, opens a pull
+# request that points deployment/aws-provider-installer.yaml at the new version.
 #
-# "Practice run" (ticked by default) uses the version already on main and tags rehearsal-<run id>-testing. Untick it
-# for a real release: that tags <version>-testing. The staging repo deletes every image after 88 days.
+# "Practice run" (ticked by default) uses the version already on main and tags rehearsal-<run id>-testing. The build
+# and publish jobs run in the practice environment (no approval), whose settings point at a separate staging repo
+# and public repo, so a practice run never writes to the real ones; it publishes under rehearsal-<run id> tags only.
+# (It still reads the real public repo's tags, anonymously, to check that no newer release is out.)
+# Set every variable these jobs read on the environment itself: GitHub falls back to a repository variable of the
+# same name when the environment has none, and that could point a practice run at a real account.
+# Untick it for a real release: that builds in the staging environment and tags <version>-testing, then, after an
+# approval in the prod environment, writes the public version tags, and, after a second approval, the alias tags.
+# Both staging repos, the real one and the practice one, delete every image after 88 days.
+#
+# One real run at a time and one practice run at a time (the release-image-real and release-image-practice
+# concurrency groups): a real run waiting for its approval makes later real runs wait, but not practice runs.
+# A practice run fails at check-fresh if a real run publishes a higher version while it runs; start a new practice
+# run with the version now on main (a re-run keeps the old version).
 #
 # Re-run buttons:
 # - Re-run failed jobs after build succeeded (integ failed): reuses build's digest; no rebuild.
 # - Re-run failed jobs after build failed: builds again from scratch (the version check isn't re-run).
 # - Re-run all jobs: checks the version again, then builds from scratch.
 # - A rebuild moves <version>-testing to its new digest, so the last build of a version wins. Don't re-run an
-#   older run of the same version. (Practice runs each have their own tag.)
+#   older run of the same version: publish-version-tags refuses a build that lost its -testing tag, unless its
+#   first version tag is already public on it (then it finishes). (Practice runs each have their own tag.)
+# - Re-running publish-version-tags (after it failed or succeeded): copies the image again only if its first
+#   version tag isn't on build's digest yet, skips the signing if build's digest is already signed by this
+#   workflow, and writes only the version tags not on it yet. A real run waits for approval again.
+# - "Copy the tested image to the public repo, with no tag" or "Sign the tested image" failed: this attempt wrote
+#   no version tag (tags an earlier attempt wrote stay). After a first attempt, the image may be left in the
+#   public repo with no tag (signed or not); nothing deletes it, as ECR Public has no lifecycle rules, but no tag
+#   points at it. Re-run publish-version-tags (a real run waits for approval again): it copies or signs as
+#   needed, then tags. If a later build moved <version>-testing and no version tag is public yet, the copy step
+#   refuses instead: release from the newer run.
+# - "Check the version tags are free" failed because a tag is on another digest: nothing was written. This
+#   workflow can't move a public version tag, so start a new run (practice) or release a new version (real).
+# - "Copy the tested image to the public repo, with no tag" or "Point the version tags at the signed image"
+#   stopped on a tag that points at another digest: don't re-run; check that tag first.
+# - verify-image failed: it only reads and needs no approval, so re-run it alone (Re-run failed jobs). If it said a
+#   tag "is on another image", don't re-run; check that tag first.
+# - public-image-integ failed: nothing was moved; Re-run failed jobs re-tests the same public image.
+# - publish-alias-tags: a re-run (after it failed or succeeded) skips the aliases already on build's digest and
+#   writes only the rest; a real run waits for approval again. A failure before latest leaves latest on the
+#   previous release. If it said "a newer release exists" or that an alias points at another digest, don't
+#   re-run; check that first. If it could not read the releases, re-run it.
+# - verify-alias-tags failed: it only reads and needs no approval, so re-run it alone (Re-run failed jobs). If it
+#   said an alias "is on another image", don't re-run; check that alias first. If it said the image "has no
+#   signature", re-run it once (a read can fail); if it fails again, check the signature first:
+#   publish-version-tags checked it right after signing.
+# - bump-manifest-pr failed: it needs no approval, so re-run it alone. It reuses a branch or open pull request an
+#   earlier attempt made if that holds the same change, and never force-pushes. If it said main "has moved on to
+#   another version", the image release is fine: bump deployment/aws-provider-installer.yaml by hand only if that
+#   newer version is not released yet; otherwise its own release opens the pull request.
 
 on:
   workflow_dispatch:
@@ -30,7 +75,7 @@ run-name: Release ${{ inputs.version }}${{ inputs.practice && ' (practice)' || '
 permissions: {}
 
 concurrency:
-  group: release-image
+  group: release-image-${{ inputs.practice && 'practice' || 'real' }}
   cancel-in-progress: false
   queue: max
 
@@ -70,7 +115,7 @@ jobs:
     # Only the real repo has the staging role; a fork run skips build and integ instead of failing.
     if: github.repository == 'aws/secrets-store-csi-driver-provider-aws'
     runs-on: ubuntu-latest
-    environment: staging
+    environment: ${{ inputs.practice && 'practice' || 'staging' }}
     # arm64 builds under QEMU.
     timeout-minutes: 90
     permissions:
@@ -85,14 +130,34 @@ jobs:
     outputs:
       digest: ${{ steps.check.outputs.digest }}
       imageRepo: ${{ steps.tags.outputs.imageRepo }}
+      stagingRegistry: ${{ steps.tags.outputs.registry }}
       testingTag: ${{ steps.tags.outputs.testingTag }}
       # The version tag name: X.Y.Z, or rehearsal-<run id> in a practice run.
       stageTag: ${{ steps.tags.outputs.stageTag }}
     steps:
+      # This job can get AWS credentials, so it may only reach these hosts. The staging registry is this run's
+      # environment's (real or practice). *.actions.githubusercontent.com is GitHub's own (the OIDC token host
+      # changes per run). The ECR and STS hosts assume the staging registry is in us-west-2.
       - name: Harden Runner
         uses: step-security/harden-runner@9af89fc71515a100421586dfdb3dc9c984fbf411 # v2.19.4
         with:
-          egress-policy: audit
+          egress-policy: block
+          allowed-endpoints: >
+            github.com:443
+            ${{ vars.STAGING_REGISTRY }}:443
+            api.ecr.us-west-2.amazonaws.com:443
+            sts.us-west-2.amazonaws.com:443
+            public.ecr.aws:443
+            d2glxqk2uabbnd.cloudfront.net:443
+            d5l0dvt14r5h8.cloudfront.net:443
+            registry-1.docker.io:443
+            auth.docker.io:443
+            production.cloudfront.docker.com:443
+            cdn.alpinelinux.org:443
+            dl-cdn.alpinelinux.org:443
+            proxy.golang.org:443
+            tuf-repo-cdn.sigstore.dev:443
+            *.actions.githubusercontent.com:443
 
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -106,6 +171,7 @@ jobs:
           VERSION: ${{ inputs.version }}
           PRACTICE: ${{ inputs.practice }}
           STAGING_REGISTRY: ${{ vars.STAGING_REGISTRY }}
+          STAGING_REPO_NAME: ${{ vars.STAGING_REPO_NAME }}
 
       # id-token: write covers the whole job, so every step here, setup actions and post steps included, can request
       # the job's OIDC token and with it the push role. The pins stop the pinned code from changing under us: every
@@ -224,6 +290,452 @@ jobs:
       imageTagAmd64: ${{ needs.build.outputs.testingTag }}
       imageTagArm64: ${{ needs.build.outputs.testingTag }}
       imageDigest: ${{ needs.build.outputs.digest }}
+      requireDigest: true
     secrets:
       ROLE_ARN: ${{ secrets.ROLE_ARN }}
       POD_IDENTITY_ROLE_ARN: ${{ secrets.POD_IDENTITY_ROLE_ARN }}
+
+  # A real run's prod environment waits for a reviewer other than the releaser.
+  publish-version-tags:
+    name: Publish the version tags
+    needs: [build, integ]
+    # Keep this guard in any future `if:`.
+    if: github.repository == 'aws/secrets-store-csi-driver-provider-aws'
+    # A fixed image, not ubuntu-latest (which moves to a new Ubuntu release in November 2026): the steps rely on
+    # the preinstalled aws, jq and python3.
+    runs-on: ubuntu-24.04
+    environment: ${{ inputs.practice && 'practice' || 'prod' }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_RETRY_MODE: standard
+      AWS_MAX_ATTEMPTS: '5'
+    outputs:
+      publicRepo: ${{ steps.write.outputs.publicRepo }}
+    steps:
+      # This job can get AWS credentials, so it may only reach these hosts. The staging registry is the one build
+      # pushed to, plus the S3 host its image layers download from. *.actions.githubusercontent.com is GitHub's own
+      # (the OIDC token host changes per run). The staging ECR and S3 hosts assume the registry is in us-west-2.
+      - name: Harden Runner
+        uses: step-security/harden-runner@9af89fc71515a100421586dfdb3dc9c984fbf411 # v2.19.4
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            github.com:443
+            release-assets.githubusercontent.com:443
+            ${{ needs.build.outputs.stagingRegistry }}:443
+            api.ecr.us-west-2.amazonaws.com:443
+            prod-us-west-2-starport-layer-bucket.s3.us-west-2.amazonaws.com:443
+            api.ecr-public.us-east-1.amazonaws.com:443
+            sts.us-east-1.amazonaws.com:443
+            public.ecr.aws:443
+            d2glxqk2uabbnd.cloudfront.net:443
+            fulcio.sigstore.dev:443
+            rekor.sigstore.dev:443
+            timestamp.sigstore.dev:443
+            tuf-repo-cdn.sigstore.dev:443
+            *.actions.githubusercontent.com:443
+
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Work out the public tags
+        id: tags
+        run: bash .github/scripts/public-tags.sh
+        env:
+          VERSION: ${{ inputs.version }}
+          PRACTICE: ${{ inputs.practice }}
+
+      - name: Check the role ARNs
+        id: accounts
+        run: bash .github/scripts/publish-image.sh role-accounts
+        env:
+          PUBLISH_ROLE_ARN: ${{ vars.PUBLISH_ROLE_ARN }}
+          STAGING_PULL_ROLE_ARN: ${{ vars.STAGING_PULL_ROLE_ARN }}
+
+      # Tool setup runs before any AWS credentials exist: a pinned crane release, checked against a pinned sha256.
+      - name: Install crane
+        run: bash .github/scripts/install-crane.sh
+
+      # The same way: a pinned cosign release, checked against a pinned sha256.
+      - name: Install cosign
+        run: bash .github/scripts/sign-image.sh install-cosign
+
+      # Credentials go to step outputs only, never to the job environment; each AWS step gets them through its own
+      # env:. allowed-account-ids comes from the same ARN the role-accounts step checked. The session name puts the
+      # run in the publish account's CloudTrail.
+      - name: Get AWS credentials
+        id: aws
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ vars.PUBLISH_ROLE_ARN }}
+          role-session-name: ascp-publish-${{ github.run_id }}-${{ github.run_attempt }}
+          # ECR Public's auth (aws ecr-public get-login-password) uses us-east-1 (it also has a us-west-2
+          # endpoint, not used here).
+          aws-region: us-east-1
+          allowed-account-ids: ${{ steps.accounts.outputs.publishAccountId }}
+          mask-aws-account-id: false
+          output-credentials: true
+          output-env-credentials: false
+
+      # A second, separate login for the read-only staging pull role. Neither role can assume the other; only the
+      # copy step gets these keys. The session name puts the run in the staging account's CloudTrail.
+      - name: Get the staging pull credentials
+        id: pull
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ vars.STAGING_PULL_ROLE_ARN }}
+          role-session-name: ascp-pull-${{ github.run_id }}-${{ github.run_attempt }}
+          aws-region: us-east-1
+          allowed-account-ids: ${{ steps.accounts.outputs.pullAccountId }}
+          mask-aws-account-id: false
+          output-credentials: true
+          output-env-credentials: false
+
+      - name: Check no AWS keys reached the job environment
+        run: bash .github/scripts/publish-image.sh no-env-credentials
+
+      - name: Check the version tags are free
+        run: bash .github/scripts/publish-image.sh precheck-version-tags
+        env:
+          PUBLIC_REPO: ${{ vars.PUBLIC_REPO }}
+          PRACTICE: ${{ inputs.practice }}
+          DIGEST: ${{ needs.build.outputs.digest }}
+          VERSION_TAGS: ${{ steps.tags.outputs.versionTags }}
+
+      # By digest, with no tag: nothing in the public repo points at the image until it is signed. It then checks
+      # the public image has exactly the two platforms, before the signing.
+      - name: Copy the tested image to the public repo, with no tag
+        run: bash .github/scripts/publish-image.sh copy-image
+        env:
+          AWS_ACCESS_KEY_ID: ${{ steps.aws.outputs.aws-access-key-id }}
+          AWS_SECRET_ACCESS_KEY: ${{ steps.aws.outputs.aws-secret-access-key }}
+          AWS_SESSION_TOKEN: ${{ steps.aws.outputs.aws-session-token }}
+          PUBLIC_REPO: ${{ vars.PUBLIC_REPO }}
+          PRACTICE: ${{ inputs.practice }}
+          DIGEST: ${{ needs.build.outputs.digest }}
+          VERSION_TAGS: ${{ steps.tags.outputs.versionTags }}
+          IMAGE_REPO: ${{ needs.build.outputs.imageRepo }}
+          STAGING_PULL_ROLE_ARN: ${{ vars.STAGING_PULL_ROLE_ARN }}
+          STAGING_PULL_ACCESS_KEY_ID: ${{ steps.pull.outputs.aws-access-key-id }}
+          STAGING_PULL_SECRET_ACCESS_KEY: ${{ steps.pull.outputs.aws-secret-access-key }}
+          STAGING_PULL_SESSION_TOKEN: ${{ steps.pull.outputs.aws-session-token }}
+
+      # Signed before any version tag points at it, so a failed signing leaves no public tag on an unsigned image.
+      # Keyless: cosign signs with this job's GitHub OIDC token (the job's id-token: write), and the publish role's
+      # keys only log it in to push the signature next to the image.
+      - name: Sign the tested image
+        run: bash .github/scripts/sign-image.sh sign
+        env:
+          AWS_ACCESS_KEY_ID: ${{ steps.aws.outputs.aws-access-key-id }}
+          AWS_SECRET_ACCESS_KEY: ${{ steps.aws.outputs.aws-secret-access-key }}
+          AWS_SESSION_TOKEN: ${{ steps.aws.outputs.aws-session-token }}
+          PUBLIC_REPO: ${{ vars.PUBLIC_REPO }}
+          PRACTICE: ${{ inputs.practice }}
+          DIGEST: ${{ needs.build.outputs.digest }}
+
+      # Only after the signing. The image is already in the public repo, so this needs no staging keys.
+      - name: Point the version tags at the signed image
+        id: write
+        run: bash .github/scripts/publish-image.sh write-version-tags
+        env:
+          AWS_ACCESS_KEY_ID: ${{ steps.aws.outputs.aws-access-key-id }}
+          AWS_SECRET_ACCESS_KEY: ${{ steps.aws.outputs.aws-secret-access-key }}
+          AWS_SESSION_TOKEN: ${{ steps.aws.outputs.aws-session-token }}
+          PUBLIC_REPO: ${{ vars.PUBLIC_REPO }}
+          PRACTICE: ${{ inputs.practice }}
+          DIGEST: ${{ needs.build.outputs.digest }}
+          VERSION_TAGS: ${{ steps.tags.outputs.versionTags }}
+
+      # The copy, sign and tag steps remove their registry logins themselves, on every exit. This is a backstop for a
+      # killed process.
+      - name: Remove any registry logins left behind
+        if: always()
+        run: rm -rf "${RUNNER_TEMP:?}"/dc.*
+
+  # Reads the version tags back the way a customer does, with no way to get AWS credentials: no id-token
+  # permission, no environment, no secrets, and no actions besides harden-runner and checkout.
+  verify-image:
+    name: Verify the public image
+    needs: [build, publish-version-tags]
+    # Keep this guard in any future `if:`.
+    if: github.repository == 'aws/secrets-store-csi-driver-provider-aws'
+    # A fixed image, not ubuntu-latest: the job relies on the preinstalled python3, curl, tar, sha256sum and GNU
+    # timeout.
+    runs-on: ubuntu-24.04
+    # Installing crane can take about 4 minutes and the check stops itself after 10; this is only a backstop.
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@9af89fc71515a100421586dfdb3dc9c984fbf411 # v2.19.4
+        with:
+          egress-policy: audit
+
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Work out the public tags
+        id: tags
+        run: bash .github/scripts/public-tags.sh
+        env:
+          VERSION: ${{ inputs.version }}
+          PRACTICE: ${{ inputs.practice }}
+
+      # A pinned crane release, checked against a pinned sha256. The check reads the public tags with it.
+      - name: Install crane
+        run: bash .github/scripts/install-crane.sh
+
+      - name: Check the version tags anonymously
+        run: bash .github/scripts/verify-public-image.sh version-tags
+        env:
+          # The script runs no AWS tools; this keeps any that might from asking the instance for credentials.
+          AWS_EC2_METADATA_DISABLED: 'true'
+          PUBLIC_REPO: ${{ needs.publish-version-tags.outputs.publicRepo }}
+          PRACTICE: ${{ inputs.practice }}
+          DIGEST: ${{ needs.build.outputs.digest }}
+          VERSION_TAGS: ${{ steps.tags.outputs.versionTags }}
+
+  # The integration tests again, on the public image a customer pulls, pinned by build's digest. This job does hold
+  # AWS credentials (integ.yml's, for the test cluster and the Secrets Manager fixtures), but not to pull the image.
+  public-image-integ:
+    name: Integration tests on the public image
+    needs: [build, publish-version-tags, verify-image]
+    # Keep this guard in any future `if:`.
+    if: github.repository == 'aws/secrets-store-csi-driver-provider-aws'
+    uses: $/.github/workflows/integ.yml
+    permissions:
+      id-token: write
+      contents: read
+      packages: read
+    with:
+      imageRepo: ${{ needs.publish-version-tags.outputs.publicRepo }}
+      # stageTag is the first version tag: X.Y.Z, or rehearsal-<run id> in a practice run.
+      imageTagAmd64: ${{ needs.build.outputs.stageTag }}
+      imageTagArm64: ${{ needs.build.outputs.stageTag }}
+      imageDigest: ${{ needs.build.outputs.digest }}
+      requireDigest: true
+    # By name, never `secrets: inherit`, the same as the integ job.
+    secrets:
+      ROLE_ARN: ${{ secrets.ROLE_ARN }}
+      POD_IDENTITY_ROLE_ARN: ${{ secrets.POD_IDENTITY_ROLE_ARN }}
+
+  # A real run's prod environment waits for a reviewer other than the releaser, a second time.
+  publish-alias-tags:
+    name: Publish the alias tags
+    needs: [build, publish-version-tags, verify-image, public-image-integ]
+    # Keep this guard in any future `if:`.
+    if: github.repository == 'aws/secrets-store-csi-driver-provider-aws'
+    # A fixed image, not ubuntu-latest: the steps rely on the preinstalled aws, jq and python3.
+    runs-on: ubuntu-24.04
+    environment: ${{ inputs.practice && 'practice' || 'prod' }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_RETRY_MODE: standard
+      AWS_MAX_ATTEMPTS: '5'
+    outputs:
+      previousDigests: ${{ steps.copy.outputs.previousDigests }}
+    steps:
+      # This job can get AWS credentials, so it may only reach these hosts. *.actions.githubusercontent.com is
+      # GitHub's own (the OIDC token host changes per run).
+      - name: Harden Runner
+        uses: step-security/harden-runner@9af89fc71515a100421586dfdb3dc9c984fbf411 # v2.19.4
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            github.com:443
+            release-assets.githubusercontent.com:443
+            api.ecr-public.us-east-1.amazonaws.com:443
+            sts.us-east-1.amazonaws.com:443
+            public.ecr.aws:443
+            *.actions.githubusercontent.com:443
+
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Check the public repo is the one the version tags went to
+        run: '[[ -n "$PUBLIC_REPO" && "$PUBLIC_REPO" == "$PUBLISHED_REPO" ]] || { echo "::error::PUBLIC_REPO is not the repo publish-version-tags wrote to"; exit 1; }'
+        env:
+          PUBLIC_REPO: ${{ vars.PUBLIC_REPO }}
+          PUBLISHED_REPO: ${{ needs.publish-version-tags.outputs.publicRepo }}
+
+      - name: Work out the public tags
+        id: tags
+        run: bash .github/scripts/public-tags.sh
+        env:
+          VERSION: ${{ inputs.version }}
+          PRACTICE: ${{ inputs.practice }}
+
+      - name: Check the role ARNs
+        id: accounts
+        run: bash .github/scripts/publish-image.sh role-accounts
+        env:
+          PUBLISH_ROLE_ARN: ${{ vars.PUBLISH_ROLE_ARN }}
+          STAGING_PULL_ROLE_ARN: ${{ vars.STAGING_PULL_ROLE_ARN }}
+
+      # Tool setup runs before any AWS credentials exist.
+      - name: Install crane
+        run: bash .github/scripts/install-crane.sh
+
+      # The same credentials setup as publish-version-tags.
+      - name: Get AWS credentials
+        id: aws
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ vars.PUBLISH_ROLE_ARN }}
+          role-session-name: ascp-publish-${{ github.run_id }}-${{ github.run_attempt }}
+          aws-region: us-east-1
+          allowed-account-ids: ${{ steps.accounts.outputs.publishAccountId }}
+          mask-aws-account-id: false
+          output-credentials: true
+          output-env-credentials: false
+
+      - name: Check no AWS keys reached the job environment
+        run: bash .github/scripts/publish-image.sh no-env-credentials
+
+      # Runs before the first alias write. It reads anonymously in both modes, so it gets no keys.
+      - name: Check no newer release is published
+        id: fresh
+        run: bash .github/scripts/publish-image.sh check-fresh
+        env:
+          PUBLIC_REPO: ${{ vars.PUBLIC_REPO }}
+          PRACTICE: ${{ inputs.practice }}
+          VERSION: ${{ inputs.version }}
+
+      - name: Point the alias tags at the tested image
+        id: copy
+        run: bash .github/scripts/publish-image.sh copy-alias-tags
+        env:
+          AWS_ACCESS_KEY_ID: ${{ steps.aws.outputs.aws-access-key-id }}
+          AWS_SECRET_ACCESS_KEY: ${{ steps.aws.outputs.aws-secret-access-key }}
+          AWS_SESSION_TOKEN: ${{ steps.aws.outputs.aws-session-token }}
+          PUBLIC_REPO: ${{ vars.PUBLIC_REPO }}
+          PRACTICE: ${{ inputs.practice }}
+          DIGEST: ${{ needs.build.outputs.digest }}
+          ALIAS_TAGS: ${{ steps.tags.outputs.aliasTags }}
+          PREVIOUS_RELEASE_DIGEST: ${{ steps.fresh.outputs.previousReleaseDigest }}
+
+      # The alias step removes its registry login itself, on every exit. This is a backstop for a killed process.
+      - name: Remove any registry logins left behind
+        if: always()
+        run: rm -rf "${RUNNER_TEMP:?}"/dc.*
+
+  # Reads the alias tags back the way a customer does, with no way to get AWS credentials, the same as
+  # verify-image.
+  verify-alias-tags:
+    name: Verify the public alias tags
+    needs: [build, publish-version-tags, publish-alias-tags]
+    # Keep this guard in any future `if:`.
+    if: github.repository == 'aws/secrets-store-csi-driver-provider-aws'
+    # A fixed image, not ubuntu-latest: the job relies on the preinstalled jq, curl, tar, sha256sum and GNU timeout.
+    # The signature check downloads cosign from github.com and reads from Sigstore.
+    runs-on: ubuntu-24.04
+    # Installing crane and cosign can take a few minutes, the alias check stops itself after 10 and the signature
+    # check reads at most 4 times; this is only a backstop.
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@9af89fc71515a100421586dfdb3dc9c984fbf411 # v2.19.4
+        with:
+          egress-policy: audit
+
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Work out the public tags
+        id: tags
+        run: bash .github/scripts/public-tags.sh
+        env:
+          VERSION: ${{ inputs.version }}
+          PRACTICE: ${{ inputs.practice }}
+
+      # A pinned crane release, checked against a pinned sha256. The check reads the alias tags with it.
+      - name: Install crane
+        run: bash .github/scripts/install-crane.sh
+
+      - name: Check the alias tags anonymously
+        run: bash .github/scripts/verify-public-image.sh alias-tags
+        env:
+          # The script runs no AWS tools; this keeps any that might from asking the instance for credentials.
+          AWS_EC2_METADATA_DISABLED: 'true'
+          PUBLIC_REPO: ${{ needs.publish-version-tags.outputs.publicRepo }}
+          PRACTICE: ${{ inputs.practice }}
+          DIGEST: ${{ needs.build.outputs.digest }}
+          ALIAS_TAGS: ${{ steps.tags.outputs.aliasTags }}
+          PREVIOUS_DIGESTS: ${{ needs.publish-alias-tags.outputs.previousDigests }}
+
+      - name: Install cosign
+        run: bash .github/scripts/sign-image.sh install-cosign
+
+      # The check a customer runs: the signature on build's digest is from release.yml in this repo, on this run's
+      # branch (main in a real run).
+      - name: Check the signature anonymously
+        run: bash .github/scripts/sign-image.sh verify
+        env:
+          AWS_EC2_METADATA_DISABLED: 'true'
+          PUBLIC_REPO: ${{ needs.publish-version-tags.outputs.publicRepo }}
+          PRACTICE: ${{ inputs.practice }}
+          DIGEST: ${{ needs.build.outputs.digest }}
+
+  # Real runs only, once every alias serves the new image: a pull request that points the raw install manifest
+  # (served straight from main) at the new version. Nothing here merges it: main's rules need human approvals.
+  bump-manifest-pr:
+    name: Open the install manifest pull request
+    needs: [build, publish-version-tags, verify-alias-tags]
+    # Keep this guard in any future `if:`.
+    if: github.repository == 'aws/secrets-store-csi-driver-provider-aws' && !inputs.practice
+    # A fixed image, not ubuntu-latest: the steps rely on the preinstalled git, gh, jq and diff.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # push the release/bump-manifest-<version> branch
+      pull-requests: write # open the pull request
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@9af89fc71515a100421586dfdb3dc9c984fbf411 # v2.19.4
+        with:
+          egress-policy: audit
+
+      # The latest main, with full history for the comparisons in open-pr. The steps run main's copy of
+      # bump-manifest.sh, not this run's, on purpose: they edit the latest main.
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: main
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Point the install manifest at the new version
+        id: edit
+        run: bash .github/scripts/bump-manifest.sh edit
+        env:
+          PUBLIC_REPO: ${{ needs.publish-version-tags.outputs.publicRepo }}
+          PRACTICE: ${{ inputs.practice }}
+          VERSION: ${{ inputs.version }}
+          DIGEST: ${{ needs.build.outputs.digest }}
+
+      # The only step with the token.
+      - name: Open the pull request
+        if: steps.edit.outputs.changed == 'true'
+        run: bash .github/scripts/bump-manifest.sh open-pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLIC_REPO: ${{ needs.publish-version-tags.outputs.publicRepo }}
+          PRACTICE: ${{ inputs.practice }}
+          VERSION: ${{ inputs.version }}
