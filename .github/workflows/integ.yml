@@ -112,6 +112,9 @@ jobs:
 
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          allow-unsafe-pr-checkout: true
+          ref: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.sha || github.sha }}
 
       # Checks every image input (in every cell) and sets PRIVTAG, before any AWS login or cluster.
       - name: Resolve image
