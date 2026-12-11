@@ -95,7 +95,7 @@ eksctl utils associate-iam-oidc-provider --region="$REGION" --cluster="$CLUSTERN
 ```shell
 eksctl create iamserviceaccount --name nginx-irsa-deployment-sa --region="$REGION" --cluster "$CLUSTERNAME" --attach-policy-arn "$POLICY_ARN" --approve --override-existing-serviceaccounts
 ```
-For private clusters, use the [STS interface VPC endpoint](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_interface_vpc_endpoints.html) (`com.amazonaws.<region>.sts`) or, with FIPS enabled, the [STS FIPS endpoint](#use-fips-endpoints).
+For private clusters, use the [STS interface VPC endpoint](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_interface_vpc_endpoints.html) (`com.amazonaws.<region>.sts`) or, with FIPS enabled, the [STS FIPS endpoint](https://docs.aws.amazon.com/general/latest/gr/sts.html#sts_region).
 
 3. Create the SecretProviderClass which tells the AWS provider which secrets are to be mounted in the pod. The ExampleSecretProviderClass-IRSA.yaml in the [examples](./examples) directory will mount "MySecret" created above:
 ```shell
@@ -420,12 +420,14 @@ envsubst < deployment/private-installer.yaml | kubectl apply -f -
 
 ### Use FIPS endpoints
 
-With Helm, `--set useFipsEndpoint=true` sets `AWS_USE_FIPS_ENDPOINT=true` on the provider. This enables [FIPS endpoints](https://aws.amazon.com/compliance/fips/) for Secrets Manager, SSM Parameter Store, and STS in supported Regions.
+With Helm, `--set useFipsEndpoint=true` sets `AWS_USE_FIPS_ENDPOINT=true` on the provider. This enables [FIPS endpoints](https://aws.amazon.com/compliance/fips/) for Secrets Manager, SSM Parameter Store, and STS. Turn on FIPS only in Regions that have FIPS endpoints. Elsewhere the FIPS hostnames don't resolve and the requests fail.
 
 ```shell
 helm repo add aws-secrets-manager https://aws.github.io/secrets-store-csi-driver-provider-aws
 helm install -n kube-system secrets-provider-aws aws-secrets-manager/secrets-store-csi-driver-provider-aws --set useFipsEndpoint=true
 ```
+
+If you install with kubectl, set `AWS_USE_FIPS_ENDPOINT=true` in the provider DaemonSet's environment instead.
 
 ### Client-Side Rate-Limitting to Kubernetes API server
 
