@@ -11,7 +11,7 @@ PUBLIC=public.ecr.aws/aws-secrets-manager/secrets-store-csi-driver-provider-aws
 setup() {
 	export GITHUB_ENV="$BATS_TEST_TMPDIR/github_env"
 	: >"$GITHUB_ENV"
-	export IMAGE_REPO=$PUBLIC TAG_AMD64=3.1.4 TAG_ARM64=3.1.4 IMAGE_TAG=3.1.4 IMAGE_DIGEST=""
+	export IMAGE_REPO=$PUBLIC TAG_AMD64=3.1.4 TAG_ARM64=3.1.4 IMAGE_TAG=3.1.4 IMAGE_DIGEST="" REQUIRE_DIGEST=""
 }
 
 resolve() {
@@ -48,6 +48,21 @@ accepts_repo() {
 	expect_status 0
 	expect_eq "$(cat "$GITHUB_ENV")" "PRIVTAG=3.1.4@$DIGEST"
 	expect_eq "$(grep -c '^PRIVTAG=' "$GITHUB_ENV")" 1
+}
+
+@test "requireDigest: an empty digest fails and writes nothing" {
+	export REQUIRE_DIGEST=true
+	resolve
+	expect_status 1
+	has_line "✘ imageDigest is required when requireDigest is true"
+	expect_eq "$(cat "$GITHUB_ENV")" ""
+}
+
+@test "requireDigest: with a digest, PRIVTAG is tag@digest" {
+	export REQUIRE_DIGEST=true IMAGE_DIGEST=$DIGEST
+	resolve
+	expect_status 0
+	expect_eq "$(cat "$GITHUB_ENV")" "PRIVTAG=3.1.4@$DIGEST"
 }
 
 @test "the 3 real repo shapes are accepted" {

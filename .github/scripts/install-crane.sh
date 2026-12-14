@@ -68,7 +68,7 @@ work_dir=$(mktemp -d "${TMPDIR:-/tmp}/install-crane.XXXXXX") || fail "could not 
 url="https://github.com/google/go-containerregistry/releases/download/$CRANE_VERSION/go-containerregistry_$asset.tar.gz"
 # --retry covers timeouts and the transient HTTP errors (408, 429, 500, 502, 503, 504). Each try stops after 60
 # seconds and no retry starts after 180 seconds (even if the server asks for a longer wait), so the download ends
-# within about 4 minutes, well inside the validate job's 10 minute limit.
+# within about 4 minutes, inside the time limit of every job that runs this (10 minutes or more).
 curl --silent --show-error --fail --location --proto =https --proto-redir =https --retry 3 --max-time 60 \
 	--retry-max-time 180 \
 	--output "$work_dir/crane.tar.gz" "$url" || rc=$?

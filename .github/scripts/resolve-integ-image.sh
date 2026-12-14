@@ -7,8 +7,9 @@
 # Every cell checks every input (repo, both tags, digest), not just its own tag, so a bad run fails in all cells
 # before any of them logs in to AWS or creates a cluster.
 #
-# Inputs (environment): IMAGE_REPO, TAG_AMD64, TAG_ARM64, IMAGE_TAG (this cell's tag), IMAGE_DIGEST (optional),
-# GITHUB_ENV. Bash 3.2 compatible.
+# Inputs (environment): IMAGE_REPO, TAG_AMD64, TAG_ARM64, IMAGE_TAG (this cell's tag), IMAGE_DIGEST (optional,
+# required when REQUIRE_DIGEST is "true"), REQUIRE_DIGEST (optional, default "false"), GITHUB_ENV.
+# Bash 3.2 compatible.
 
 set -euo pipefail
 
@@ -19,6 +20,7 @@ TAG_AMD64="${TAG_AMD64:-}"
 TAG_ARM64="${TAG_ARM64:-}"
 IMAGE_TAG="${IMAGE_TAG:-}"
 IMAGE_DIGEST="${IMAGE_DIGEST:-}"
+REQUIRE_DIGEST="${REQUIRE_DIGEST:-false}"
 GITHUB_ENV="${GITHUB_ENV:-}"
 
 # A path part, by Docker's rule: lowercase letters and digits, joined by ".", "_", "__" or one or more "-".
@@ -74,6 +76,11 @@ if ((safe == 1)); then
 	# 4. The digest, if given, is sha256 + 64 lowercase hex.
 	if [[ -n "$IMAGE_DIGEST" && ! "$IMAGE_DIGEST" =~ $DIGEST_RE ]]; then
 		fail "imageDigest '$IMAGE_DIGEST' is not sha256:<64 lowercase hex>"
+	fi
+
+	# 5. A release run must pin by digest.
+	if [[ "$REQUIRE_DIGEST" == "true" && -z "$IMAGE_DIGEST" ]]; then
+		fail "imageDigest is required when requireDigest is true"
 	fi
 fi
 

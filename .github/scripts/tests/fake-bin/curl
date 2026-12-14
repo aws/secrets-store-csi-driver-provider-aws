@@ -1,9 +1,14 @@
 #!/usr/bin/env bash
 #
-# Test fake for curl. Accepts only the crane download install-crane.sh makes:
+# Test fake for curl. Accepts only the two downloads the release scripts make:
+# the crane download install-crane.sh makes:
 #   curl --silent --show-error --fail --location --proto =https --proto-redir =https --retry 3 --max-time 60
 #        --retry-max-time 180
 #        --output <f> https://github.com/google/go-containerregistry/releases/download/v<X.Y.Z>/go-containerregistry_Linux_<x86_64|arm64>.tar.gz
+# and the cosign download sign-image.sh install-cosign makes:
+#   curl --silent --show-error --fail --location --proto =https --proto-redir =https --retry 3 --max-time 120
+#        --retry-max-time 180
+#        --output <f> https://github.com/sigstore/cosign/releases/download/v<X.Y.Z>/cosign-linux-<amd64|arm64>
 #
 # $FAKE_DIR/routes has one line per URL: "<url> <fixture>[,<fixture>...]". The Nth call to a URL gets the Nth
 # fixture (the last one repeats). A fixture is $FAKE_DIR/fixtures/<name>.download (the file's bytes), "http404"
@@ -34,16 +39,24 @@ routed_fixture() {
 	echo "${responses[$index]}"
 }
 
-download_re='^https://github\.com/google/go-containerregistry/releases/download/v[0-9]+\.[0-9]+\.[0-9]+/go-containerregistry_Linux_(x86_64|arm64)\.tar\.gz$'
+crane_re='^https://github\.com/google/go-containerregistry/releases/download/v[0-9]+\.[0-9]+\.[0-9]+/go-containerregistry_Linux_(x86_64|arm64)\.tar\.gz$'
+cosign_re='^https://github\.com/sigstore/cosign/releases/download/v[0-9]+\.[0-9]+\.[0-9]+/cosign-linux-(amd64|arm64)$'
 if [[ $# -ne 17 || "$1" != --silent || "$2" != --show-error || "$3" != --fail || "$4" != --location ||
 	"$5" != --proto || "$6" != =https || "$7" != --proto-redir || "$8" != =https || "$9" != --retry ||
-	"${10}" != 3 || "${11}" != --max-time || "${12}" != 60 || "${13}" != --retry-max-time || "${14}" != 180 ||
+	"${10}" != 3 || "${11}" != --max-time || "${13}" != --retry-max-time || "${14}" != 180 ||
 	"${15}" != --output ]]; then
 	violation "unexpected download flags: $*"
 fi
 out=${16} url=${17}
+if [[ "${12}" == 60 ]]; then
+	max_time=60 download_re=$crane_re
+elif [[ "${12}" == 120 ]]; then
+	max_time=120 download_re=$cosign_re
+else
+	violation "unexpected download flags: $*"
+fi
 [[ "$url" =~ $download_re ]] || violation "unexpected download URL: $url"
-echo "60 $url" >>"$FAKE_DIR/curl.calls"
+echo "$max_time $url" >>"$FAKE_DIR/curl.calls"
 fixture=$(routed_fixture "$url")
 case "$fixture" in
 neterror)

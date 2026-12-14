@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 #
-# The Release workflow's steps against the private staging repo (<account>.dkr.ecr.<region>.amazonaws.com/ascp).
+# The Release workflow's steps against the private staging repo (<account>.dkr.ecr.<region>.amazonaws.com/<name>:
+# ascp in a real run, the practice repo in a practice run).
 # One command per call:
 #
 #   no-env-credentials  fails if AWS credentials, or a pointer to them, are in the job environment (they must only
@@ -10,7 +11,8 @@
 #   check-build         checks the image the build pushed, then writes digest=<DIGEST> to $GITHUB_OUTPUT
 #
 # Inputs (environment):
-#   IMAGE_REPO          <account>.dkr.ecr.<region>.amazonaws.com/ascp (all but no-env-credentials)
+#   IMAGE_REPO          <account>.dkr.ecr.<region>.amazonaws.com/<name> (all but no-env-credentials); check-build
+#                       also checks <name> is the right one for PRACTICE
 #   AWS_REGION          must be the repo's region (login, check-build)
 #   AWS_RETRY_MODE, AWS_MAX_ATTEMPTS   must be set; the AWS CLI does the retries (login, check-build)
 #   PRACTICE, DIGEST, TESTING_TAG, VERSION, ROOTFS, GITHUB_OUTPUT   (check-build)
@@ -19,20 +21,21 @@
 # release. Build labels already make that impossible; check-build also refuses a digest that carries a tag of the
 # other mode.
 #
+# The platform check (check_platforms), no-env-credentials, the input checks and the shared patterns come from
+# registry-lib.sh; publish-image.sh uses the same no-env-credentials and input checks.
+#
 # No credentials are written or printed. Bash 3.2 compatible: `set -e` is off inside functions called from `if`,
 # `||` or `&&`, so every command's exit status is tested by hand.
 
 set -euo pipefail
 
-readonly REPO_NAME=ascp
-readonly REPO_RE='^([0-9]{12})\.dkr\.ecr\.([a-z]{2}(-[a-z]+)+-[0-9])\.amazonaws\.com/ascp$'
-readonly VERSION_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+# shellcheck source-path=SCRIPTDIR source=registry-lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/registry-lib.sh"
+
 readonly RELEASE_TAG_RE='^[0-9]+\.[0-9]+\.[0-9]+(-testing)?$'
-readonly DIGEST_RE='^sha256:[0-9a-f]{64}$'
 readonly BINARY=bin/secrets-store-csi-driver-provider-aws
 readonly MODULE=github.com/aws/secrets-store-csi-driver-provider-aws
 readonly INDEX_TYPES="application/vnd.oci.image.index.v1+json application/vnd.docker.distribution.manifest.list.v2+json"
-readonly AWS_TIMEOUTS="--cli-read-timeout 30 --cli-connect-timeout 10"
 
 ok() { echo "✔ $*"; }
 fail() {
@@ -55,15 +58,6 @@ make_work_dir() {
 	work_dir=$(mktemp -d "${TMPDIR:-/tmp}/staging-image.XXXXXX") || fail "could not create a temp directory"
 }
 
-require() {
-	local name
-	for name in "$@"; do
-		if [[ -z "${!name:-}" ]]; then
-			fail "$name is not set"
-		fi
-	done
-}
-
 sha256_of() {
 	if command -v sha256sum >/dev/null 2>&1; then
 		sha256sum "$1" | awk '{ print $1 }'
@@ -74,14 +68,15 @@ sha256_of() {
 
 # --- inputs ------------------------------------------------------------------------------------------------------
 
-# Sets registry_id, registry and region from IMAGE_REPO. With "check-region", AWS_REGION must match.
+# Sets registry_id, registry, region and repo_name from IMAGE_REPO. With "check-region", AWS_REGION must match.
 parse_repo() {
 	require IMAGE_REPO
-	if [[ ! "$IMAGE_REPO" =~ $REPO_RE ]]; then
-		fail "IMAGE_REPO $(printf '%q' "$IMAGE_REPO") is not <account>.dkr.ecr.<region>.amazonaws.com/$REPO_NAME"
+	if [[ ! "$IMAGE_REPO" =~ $REGISTRY_STAGING_REPO_RE ]]; then
+		fail "IMAGE_REPO $(printf '%q' "$IMAGE_REPO") is not <account>.dkr.ecr.<region>.amazonaws.com/<name>"
 	fi
 	registry_id=${BASH_REMATCH[1]}
 	region=${BASH_REMATCH[2]}
+	repo_name=${IMAGE_REPO##*/}
 	registry=${IMAGE_REPO%/*}
 	if [[ "${1:-}" == check-region ]]; then
 		require AWS_REGION
@@ -91,21 +86,10 @@ parse_repo() {
 	fi
 }
 
-require_retries() {
-	require AWS_RETRY_MODE AWS_MAX_ATTEMPTS
-}
-
 require_practice() {
 	require PRACTICE
 	if [[ "$PRACTICE" != true && "$PRACTICE" != false ]]; then
 		fail "PRACTICE must be true or false, not $(printf '%q' "$PRACTICE")"
-	fi
-}
-
-require_digest() {
-	require DIGEST
-	if [[ ! "$DIGEST" =~ $DIGEST_RE ]]; then
-		fail "DIGEST $(printf '%q' "$DIGEST") is not sha256:<64 lowercase hex>"
 	fi
 }
 
@@ -117,14 +101,9 @@ ecr() {
 	local operation=$1 rc=0
 	shift
 	# shellcheck disable=SC2086 # AWS_TIMEOUTS is split into its flags on purpose
-	aws ecr "$operation" --registry-id "$registry_id" --repository-name "$REPO_NAME" --region "$region" "$@" \
+	aws ecr "$operation" --registry-id "$registry_id" --repository-name "$repo_name" --region "$region" "$@" \
 		--output json $AWS_TIMEOUTS >"$work_dir/out" 2>"$work_dir/err" || rc=$?
 	return "$rc"
-}
-
-# Prints the last call's error output (AWS error text; no credentials) to stderr.
-show_error() {
-	sed 's/^/  /' "$work_dir/err" >&2 || true
 }
 
 # Sets tags_file to the tags on DIGEST, one per line.
@@ -177,7 +156,7 @@ check_mode_separation() {
 				remove=$TESTING_TAG
 			fi
 			echo "  First check that $remove is still on $DIGEST (a re-run can move it). Then an admin can remove it with:" >&2
-			echo "  aws ecr batch-delete-image --registry-id $registry_id --repository-name $REPO_NAME --region $region --image-ids imageTag=$remove" >&2
+			echo "  aws ecr batch-delete-image --registry-id $registry_id --repository-name $repo_name --region $region --image-ids imageTag=$remove" >&2
 			if [[ "$PRACTICE" == true ]]; then
 				fail "practice run, but $DIGEST already has the release tag $bad"
 			fi
@@ -226,22 +205,6 @@ read_manifest() {
 
 # --- commands ----------------------------------------------------------------------------------------------------
 
-cmd_no_env_credentials() {
-	local name found=0
-	for name in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_PROFILE AWS_DEFAULT_PROFILE \
-		AWS_CONFIG_FILE AWS_SHARED_CREDENTIALS_FILE AWS_CREDENTIAL_FILE BOTO_CONFIG AWS_WEB_IDENTITY_TOKEN_FILE \
-		AWS_CONTAINER_CREDENTIALS_RELATIVE_URI AWS_CONTAINER_CREDENTIALS_FULL_URI AWS_EC2_METADATA_SERVICE_ENDPOINT; do
-		if [[ -n "${!name+set}" ]]; then
-			echo "✘ $name is set in the job environment"
-			found=1
-		fi
-	done
-	if ((found == 1)); then
-		fail "AWS credentials must reach steps only through step outputs (check output-env-credentials)"
-	fi
-	ok "no AWS credentials in the job environment"
-}
-
 cmd_login() {
 	local rc=0
 	parse_repo check-region
@@ -282,6 +245,7 @@ cmd_check_build() {
 	parse_repo check-region
 	require_retries
 	require_practice
+	check_staging_repo_name "$repo_name" || exit 1
 	require_digest
 	require VERSION TESTING_TAG ROOTFS GITHUB_OUTPUT
 	if [[ ! "$VERSION" =~ $VERSION_RE ]]; then
@@ -301,25 +265,7 @@ cmd_check_build() {
 	check_testing_tag
 	check_mode_separation
 
-	# Provenance and the SBOM add one attestation entry per platform (unknown/unknown), which is skipped. An entry
-	# marked as an attestation with any other platform is listed as attestation:<platform>, so it fails the check
-	# and can't stand in for an image. Every other entry has to be linux/amd64 or linux/arm64.
-	if ! entries=$(jq -r '
-		.manifests // error("no manifests")
-		| map(
-			(.platform // error("no platform") | "\(.os)/\(.architecture)\(if .variant then "/" + .variant else "" end)")
-				as $platform
-			| if .annotations."vnd.docker.reference.type" != "attestation-manifest" then $platform
-			elif $platform == "unknown/unknown" then empty
-			else "attestation:\($platform)" end)
-		| sort | join(" ")
-	' "$work_dir/manifest"); then
-		fail "could not read the platforms of $DIGEST"
-	fi
-	case "$entries" in
-	"linux/amd64 linux/arm64" | "linux/amd64 linux/arm64/v8") ok "platforms: $entries" ;;
-	*) fail "expected exactly linux/amd64 and linux/arm64, found: ${entries:-nothing}" ;;
-	esac
+	check_platforms "$work_dir/manifest" "$DIGEST" || exit 1
 
 	# Nothing here ties ROOTFS to DIGEST: this relies on ROOTFS being the type=local export of the same build
 	# step that pushed DIGEST (release.yml).

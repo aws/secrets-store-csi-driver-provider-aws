@@ -7,6 +7,11 @@ SCRIPTS_DIR="$(cd "$BATS_TEST_DIRNAME/.." && pwd)"
 REAL_REPO="$(cd "$SCRIPTS_DIR/../.." && pwd)"
 FIXTURES="$BATS_TEST_DIRNAME/fixtures"
 CHART_DIR=charts/secrets-store-csi-driver-provider-aws
+# Every name no-env-credentials refuses (registry-lib.sh). Tests unset them all, so the runner's own AWS settings
+# never leak into a test.
+CREDENTIAL_VARS="AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_PROFILE AWS_DEFAULT_PROFILE
+	AWS_CONFIG_FILE AWS_SHARED_CREDENTIALS_FILE AWS_CREDENTIAL_FILE BOTO_CONFIG AWS_WEB_IDENTITY_TOKEN_FILE
+	AWS_CONTAINER_CREDENTIALS_RELATIVE_URI AWS_CONTAINER_CREDENTIALS_FULL_URI AWS_EC2_METADATA_SERVICE_ENDPOINT"
 
 # --- fakes and environment ---------------------------------------------------------------------------------------
 
@@ -31,9 +36,10 @@ common_setup() {
 	export PRACTICE=false
 
 	export REPO_ROOT="$BATS_TEST_TMPDIR/repo"
-	mkdir -p "$REPO_ROOT/$CHART_DIR"
+	mkdir -p "$REPO_ROOT/$CHART_DIR" "$REPO_ROOT/deployment"
 	cp "$REAL_REPO/Makefile" "$REPO_ROOT/Makefile"
 	cp "$REAL_REPO/$CHART_DIR/Chart.yaml" "$REAL_REPO/$CHART_DIR/values.yaml" "$REPO_ROOT/$CHART_DIR/"
+	cp "$REAL_REPO/deployment/aws-provider-installer.yaml" "$REPO_ROOT/deployment/"
 }
 
 # Fails the test if a fake saw a call it didn't expect.
@@ -80,6 +86,61 @@ crane_tags() {
 
 # crane_fails <status> : the fake crane exits with <status> instead of listing tags.
 crane_fails() { echo "$1" >"$FAKE_DIR/crane-ls.exit"; }
+
+# --- anonymous reads with the fake crane (crane_read in registry-lib.sh) ------------------------------------------
+
+# Call after common_setup in tests whose script reads a public repo with crane_read.
+reads_setup() {
+	mkdir -p "$FAKE_DIR/crane"
+	local file
+	for file in crane.routes crane.keys crane.docker-config order.log; do
+		: >"$FAKE_DIR/$file"
+	done
+	unset DOCKER_CONFIG DOCKER_AUTH_CONFIG REGISTRY_AUTH_FILE
+	export REGISTRY_RETRY_SCALE=0
+	# Made-up crane errors, in the format crane v0.22.1 prints for ECR Public.
+	read_error unknown "Error: GET https://public.ecr.aws/v2/x/y/manifests/z: MANIFEST_UNKNOWN: Requested image not found"
+	read_error throttled "Error: GET https://public.ecr.aws/v2/x/y/manifests/z: TOOMANYREQUESTS: Rate exceeded"
+	# A refused HEAD is only a warning when crane then tries a GET; the GET's error is the one that counts.
+	read_error head-refused-then-throttled "2026/11/30 12:00:00 HEAD request failed, falling back on GET: HEAD https://public.ecr.aws/v2/x/y/manifests/z: unexpected status code 403 Forbidden (HEAD responses have no body, use GET for details)
+Error: GET https://public.ecr.aws/v2/x/y/manifests/z: TOOMANYREQUESTS: Rate exceeded"
+	read_error short-config "Error: error verifying size; got 5, want 10"
+	# A refusal from another host, or one only mentioned in a reply's text, is retried.
+	read_error other-host-refused "Error: GET https://made-up-blob-host.example/x: unexpected status code 403 Forbidden: made-up body"
+	read_error refusal-in-text "Error: GET https://public.ecr.aws/v2/x/y/manifests/z: unexpected status code 503 Service Unavailable: made-up body: unexpected status code 403 "
+	# Errors a retry can't fix (REGISTRY_CRANE_FINAL in registry-lib.sh).
+	read_error denied "Error: GET https://public.ecr.aws/v2/x/y/manifests/z: DENIED: made-up access denied"
+	# `crane ls` puts "reading tags for <repo>: " before the URL.
+	read_error ls-denied "Error: reading tags for public.ecr.aws/x/y: GET https://public.ecr.aws/v2/x/y/tags/list?n=1000: DENIED: made-up access denied"
+	read_error unauthorized "Error: GET https://public.ecr.aws/token/: UNAUTHORIZED: made-up authentication required"
+	read_error forbidden "Error: GET https://public.ecr.aws/v2/x/y/manifests/z: unexpected status code 403 Forbidden: made-up body"
+	read_error no-repo "Error: GET https://public.ecr.aws/v2/x/y/manifests/z: NAME_UNKNOWN: The repository with name 'y' does not exist"
+	read_error other-manifest 'Error: manifest digest: "sha256:1111111111111111111111111111111111111111111111111111111111111111" does not match requested digest: "sha256:2222222222222222222222222222222222222222222222222222222222222222" for "public.ecr.aws/x/y@sha256:2222222222222222222222222222222222222222222222222222222222222222"'
+	read_error other-config "Error: error verifying sha256 checksum after reading 10 bytes; got \"sha256:1111111111111111111111111111111111111111111111111111111111111111\", want \"sha256:2222222222222222222222222222222222222222222222222222222222222222\""
+}
+
+# read_route <key> <reply>[,<reply>...] : replaces any earlier route for the key (see fake-bin/crane).
+read_route() {
+	local routes="$FAKE_DIR/crane.routes"
+	awk -v key="$1" '$1 != key' "$routes" >"$routes.new"
+	echo "$1 $2" >>"$routes.new"
+	mv "$routes.new" "$routes"
+}
+
+# read_reply <name> <file> : a reply that prints the file's bytes.
+read_reply() { cp "$2" "$FAKE_DIR/crane/$1.out"; }
+
+# read_error <name> <error text> : a reply that prints the error to stderr and exits 1, as crane does on any failure.
+read_error() {
+	printf '%s\n' "$2" >"$FAKE_DIR/crane/$1.err"
+	echo 1 >"$FAKE_DIR/crane/$1.exit"
+}
+
+# Number of fake crane calls with one key.
+read_calls() { grep -cxF -- "$1" "$FAKE_DIR/crane.keys" || true; }
+
+# route <url> <fixture>[,<fixture>...] : what the fake curl hands back for a download (see fake-bin/curl).
+route() { echo "$1 $2" >>"$FAKE_DIR/routes"; }
 
 count_lines() { wc -l <"$1" | tr -d ' '; }
 
@@ -134,7 +195,7 @@ expect_results() {
 		"✔ $version is a valid version"
 		"✔ Makefile, Chart.yaml and values.yaml all say $version"
 		"✔ no git tag $version yet"
-		"✔ $version is not on ECR Public and is higher than the current release (3.2.0)"
+		"✔ $version is not on ECR Public (current release: 3.2.0)"
 	)
 	if [[ "${PRACTICE:-}" == true ]]; then
 		ok_lines[3]="– skipped: practice run"
