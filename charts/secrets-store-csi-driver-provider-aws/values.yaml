@@ -1,7 +1,7 @@
 image:
   repository: public.ecr.aws/aws-secrets-manager/secrets-store-csi-driver-provider-aws
   pullPolicy: IfNotPresent
-  tag: 3.2.0
+  tag: 4.0.0
 
 awsRegion: ""
 nameOverride: ""
