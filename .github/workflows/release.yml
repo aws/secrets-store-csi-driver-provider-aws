@@ -18,7 +18,7 @@ name: Release
 # Both staging repos, the real one and the practice one, delete every image after 88 days.
 #
 # Two ways in: started by hand on main, or called by the release heartbeat (heartbeat.yml on main, practice runs
-# only), which runs a practice release every night. The first step checks which of the two started the run and stops
+# only), which runs a practice release every week. The first step checks which of the two started the run and stops
 # anything else. A called run signs as release.yml, the same as a run started by hand, and hands the heartbeat when
 # build finished and whether every check passed.
 #

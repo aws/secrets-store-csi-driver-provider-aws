@@ -1,26 +1,28 @@
 name: Release heartbeat
 
-# Runs a practice release (release.yml, practice ticked) every night with the version on main. When every job of it
+# Runs a practice release (release.yml, practice ticked) every Monday with the version on main. When every job of it
 # passed, it sends one CloudWatch metric data point (ASCP/ReleaseHeartbeat GoodRun) to the practice staging account.
-# An alarm there opens a ticket when no good run has reported for about 54 hours, so a broken release pipeline (an
-# expired role, a changed action, broken signing) shows up long before the next real release needs it.
+# An alarm there opens a ticket when a calendar week (Monday 00:00 to Monday 00:00 UTC) has no good run, so a broken
+# release pipeline (an expired role, a changed action, broken signing) shows up long before the next real release
+# needs it.
 #
-# Why at night: every integration test run shares the integration-tests queue, and a practice run holds it for about
-# 80 minutes. Why :17: GitHub says scheduled runs at the start of an hour can be delayed or dropped.
-# One missed night is fine; the ticket comes a bit after 54 hours since the last good run (CloudWatch doesn't say
-# exactly how long after). The alarm is ASCPReleaseHeartbeatMissing, in the practice staging account, us-west-2.
+# Why Monday: if the run fails, the rest of the week is left to fix it and start a good run by hand before the week
+# ends and the ticket opens. Why 10:17 UTC (night in the US): every integration test run shares the integration-tests
+# queue, and a practice run holds it for about 80 minutes. Why :17: GitHub says scheduled runs at the start of an hour
+# can be delayed or dropped. The alarm is ASCPReleaseHeartbeatMissing, in the practice staging account, us-west-2.
 # To pause it: gh workflow disable heartbeat.yml (and enable to turn it back on).
 #
 # Re-runs: a re-run of a failed run sends the metric if it then passes. The data point carries the time build
 # finished (release.yml's builtAt), not the time it is sent, so any partial re-run ("Re-run failed jobs", or only
-# the metric job) counts for that build's date: a same-day retry counts, an old re-run can't push the alarm out.
+# the metric job) counts for the week of that build: a retry in the same week counts, a re-run of an older week's run
+# doesn't count for this week.
 # "Re-run all jobs" doesn't give a fresh run either: it uses the run's original commit, and the publish job refuses
 # the new build because the run's rehearsal tags already point at the first one. To retry, start a new run (Run
 # workflow).
 
 on:
   schedule:
-    - cron: '17 10 * * *' # 10:17 UTC every day, weekends included
+    - cron: '17 10 * * 1' # 10:17 UTC every Monday
   workflow_dispatch: {}
 
 run-name: Release heartbeat

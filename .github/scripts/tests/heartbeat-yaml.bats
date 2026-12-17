@@ -27,9 +27,9 @@ hb_step() {
 		select(length == 1) | .[0] | $3" "$HEARTBEAT"
 }
 
-@test "heartbeat.yml: runs at 10:17 UTC every day or by hand with no inputs, with no default permissions" {
+@test "heartbeat.yml: runs at 10:17 UTC every Monday or by hand with no inputs, with no default permissions" {
 	expect_eq "$(yq '.on | keys | join(" ")' "$HEARTBEAT")" "schedule workflow_dispatch"
-	expect_eq "$(yq '.on.schedule | map(.cron) | join(" | ")' "$HEARTBEAT")" "17 10 * * *"
+	expect_eq "$(yq '.on.schedule | map(.cron) | join(" | ")' "$HEARTBEAT")" "17 10 * * 1"
 	expect_eq "$(yq '.on.workflow_dispatch | length' "$HEARTBEAT")" 0
 	expect_eq "$(yq '.permissions | tag + " " + (length | tostring)' "$HEARTBEAT")" "!!map 0"
 	expect_eq "$(yq '.jobs | keys | join(" ")' "$HEARTBEAT")" "version release heartbeat"
