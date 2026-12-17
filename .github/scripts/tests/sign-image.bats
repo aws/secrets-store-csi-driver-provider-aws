@@ -10,6 +10,7 @@ PROD=public.ecr.aws/aws-secrets-manager/secrets-store-csi-driver-provider-aws
 SANDBOX=public.ecr.aws/example-sandbox/secrets-store-csi-driver-provider-aws
 DIGEST=sha256:3333333333333333333333333333333333333333333333333333333333333333
 WORKFLOW=aws/secrets-store-csi-driver-provider-aws/.github/workflows/release.yml
+HEARTBEAT=aws/secrets-store-csi-driver-provider-aws/.github/workflows/heartbeat.yml
 MAIN_IDENTITY=https://github.com/$WORKFLOW@refs/heads/main
 COSIGN_AMD64_URL=https://github.com/sigstore/cosign/releases/download/v3.1.4/cosign-linux-amd64
 COSIGN_ARM64_URL=https://github.com/sigstore/cosign/releases/download/v3.1.4/cosign-linux-arm64
@@ -25,7 +26,9 @@ setup() {
 	export RUNNER_TEMP="$BATS_TEST_TMPDIR/runner-temp" HOME="$BATS_TEST_TMPDIR/home" TMPDIR="$BATS_TEST_TMPDIR/tmp"
 	mkdir -p "$RUNNER_TEMP" "$HOME" "$TMPDIR"
 	unset DOCKER_CONFIG
-	export PRACTICE=true PUBLIC_REPO=$SANDBOX DIGEST GITHUB_WORKFLOW_REF=$WORKFLOW@refs/heads/main
+	export PRACTICE=true PUBLIC_REPO=$SANDBOX DIGEST JOB_WORKFLOW_REF=$WORKFLOW@refs/heads/main
+	# What GitHub sets when the heartbeat calls release.yml. The script must not read it.
+	export GITHUB_WORKFLOW_REF=$HEARTBEAT@refs/heads/main
 	export AWS_RETRY_MODE=standard AWS_MAX_ATTEMPTS=5 SIGN_RETRY_SCALE=0
 	export AWS_ACCESS_KEY_ID=AKIAPUBLISHMARKER AWS_SECRET_ACCESS_KEY=SECRETPUBLISHMARKER
 	export AWS_SESSION_TOKEN=TOKENPUBLISHMARKER
@@ -105,7 +108,7 @@ verify login=yes"
 }
 
 @test "sign: a practice run on another branch signs as that branch" {
-	export GITHUB_WORKFLOW_REF=$WORKFLOW@refs/heads/try/sign
+	export JOB_WORKFLOW_REF=$WORKFLOW@refs/heads/try/sign
 	cosign_route verify 1,0
 	sign sign
 	expect_status 0
@@ -210,7 +213,7 @@ verify login=yes"
 	for ref in "$WORKFLOW@refs/heads/try/sign" "$WORKFLOW@refs/tags/3.1.5" \
 		"aws/secrets-store-csi-driver-provider-aws/.github/workflows/integ.yml@refs/heads/main" \
 		"someone/fork/.github/workflows/release.yml@refs/heads/main"; do
-		export GITHUB_WORKFLOW_REF=$ref
+		export JOB_WORKFLOW_REF=$ref
 		sign sign
 		expect_status 1
 		has_line "✘ a real run must be $WORKFLOW on main, not $ref"
@@ -223,11 +226,36 @@ verify login=yes"
 	local ref
 	for ref in "$WORKFLOW@refs/tags/rehearsal" "someone/fork/.github/workflows/release.yml@refs/heads/main" \
 		"$WORKFLOW@refs/heads/a b"; do
-		export GITHUB_WORKFLOW_REF=$ref
+		export JOB_WORKFLOW_REF=$ref
 		sign sign
 		expect_status 1
-		has_line "✘ GITHUB_WORKFLOW_REF $(printf '%q' "$ref") is not $WORKFLOW on a branch"
+		has_line "✘ JOB_WORKFLOW_REF $(printf '%q' "$ref") is not $WORKFLOW on a branch"
 		expect_eq "$(count_lines "$FAKE_DIR/order.log")" 0
+	done
+	expect_clean
+}
+
+@test "sign and verify: heartbeat.yml is never the signing identity" {
+	local practice command
+	for practice in true false; do
+		for command in sign verify; do
+			setup
+			if [[ "$command" == verify ]]; then
+				no_credentials
+			fi
+			export PRACTICE=$practice JOB_WORKFLOW_REF=$HEARTBEAT@refs/heads/main PUBLIC_REPO=$SANDBOX
+			if [[ "$practice" == false ]]; then
+				export PUBLIC_REPO=$PROD
+			fi
+			sign "$command"
+			expect_status 1
+			if [[ "$practice" == false ]]; then
+				has_line "✘ a real run must be $WORKFLOW on main, not $HEARTBEAT@refs/heads/main"
+			else
+				has_line "✘ JOB_WORKFLOW_REF $HEARTBEAT@refs/heads/main is not $WORKFLOW on a branch"
+			fi
+			expect_eq "$(count_lines "$FAKE_DIR/order.log")" 0
+		done
 	done
 	expect_clean
 }
@@ -343,7 +371,7 @@ verify login=yes"
 
 @test "verify: a real run checks for release.yml on main only" {
 	no_credentials
-	export PRACTICE=false PUBLIC_REPO=$PROD GITHUB_WORKFLOW_REF=$WORKFLOW@refs/heads/other
+	export PRACTICE=false PUBLIC_REPO=$PROD JOB_WORKFLOW_REF=$WORKFLOW@refs/heads/other
 	sign verify
 	expect_status 1
 	has_line "✘ a real run must be $WORKFLOW on main, not $WORKFLOW@refs/heads/other"

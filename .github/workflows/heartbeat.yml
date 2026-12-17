@@ -1,0 +1,144 @@
+name: Release heartbeat
+
+# Runs a practice release (release.yml, practice ticked) every night with the version on main. When every job of it
+# passed, it sends one CloudWatch metric data point (ASCP/ReleaseHeartbeat GoodRun) to the practice staging account.
+# An alarm there opens a ticket when no good run has reported for about 54 hours, so a broken release pipeline (an
+# expired role, a changed action, broken signing) shows up long before the next real release needs it.
+#
+# Why at night: every integration test run shares the integration-tests queue, and a practice run holds it for about
+# 80 minutes. Why :17: GitHub says scheduled runs at the start of an hour can be delayed or dropped.
+# One missed night is fine; the ticket comes a bit after 54 hours since the last good run (CloudWatch doesn't say
+# exactly how long after). The alarm is ASCPReleaseHeartbeatMissing, in the practice staging account, us-west-2.
+# To pause it: gh workflow disable heartbeat.yml (and enable to turn it back on).
+#
+# Re-runs: a re-run of a failed run sends the metric if it then passes. The data point carries the time build
+# finished (release.yml's builtAt), not the time it is sent, so any partial re-run ("Re-run failed jobs", or only
+# the metric job) counts for that build's date: a same-day retry counts, an old re-run can't push the alarm out.
+# "Re-run all jobs" doesn't give a fresh run either: it uses the run's original commit, and the publish job refuses
+# the new build because the run's rehearsal tags already point at the first one. To retry, start a new run (Run
+# workflow).
+
+on:
+  schedule:
+    - cron: '17 10 * * *' # 10:17 UTC every day, weekends included
+  workflow_dispatch: {}
+
+run-name: Release heartbeat
+
+permissions: {}
+
+jobs:
+  version:
+    name: Read the version on main
+    if: github.repository == 'aws/secrets-store-csi-driver-provider-aws'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@9af89fc71515a100421586dfdb3dc9c984fbf411 # v2.19.4
+        with:
+          egress-policy: audit
+
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      # No checks here: release.yml's version check makes sure it is X.Y.Z and the Makefile and values.yaml agree.
+      - name: Read the chart version
+        id: read
+        run: |
+          version=$(yq '.version' charts/secrets-store-csi-driver-provider-aws/Chart.yaml)
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+
+  release:
+    name: Practice release
+    needs: version
+    uses: $/.github/workflows/release.yml
+    # What release.yml's jobs ask for; a called workflow can only keep or lower these.
+    permissions:
+      contents: read
+      id-token: write
+      packages: read
+    with:
+      version: ${{ needs.version.outputs.version }}
+      practice: true
+    # By name, never `secrets: inherit`, the same as release.yml's integ jobs.
+    secrets:
+      ROLE_ARN: ${{ secrets.ROLE_ARN }}
+      POD_IDENTITY_ROLE_ARN: ${{ secrets.POD_IDENTITY_ROLE_ARN }}
+
+  heartbeat:
+    name: Send the heartbeat metric
+    needs: [release]
+    # A called run whose jobs were skipped still ends green, so this checks release.yml's last job passed.
+    if: needs.release.outputs.verified == 'true'
+    runs-on: ubuntu-24.04
+    environment: practice
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+    env:
+      AWS_RETRY_MODE: standard
+      AWS_MAX_ATTEMPTS: '5'
+    steps:
+      # This job can get AWS credentials, so it may only reach these hosts. *.actions.githubusercontent.com is
+      # GitHub's own (the OIDC token host changes per run).
+      - name: Harden Runner
+        uses: step-security/harden-runner@9af89fc71515a100421586dfdb3dc9c984fbf411 # v2.19.4
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            sts.us-west-2.amazonaws.com:443
+            monitoring.us-west-2.amazonaws.com:443
+            *.actions.githubusercontent.com:443
+
+      # The integration test account's role trusts every run of this repo, so a wrong ARN could log in there. Only
+      # the heartbeat role, in the practice staging account, is accepted.
+      - name: Check the role ARN
+        id: role
+        run: |
+          expected=arn:aws:iam::737638948107:role/ASCPHeartbeatRole
+          if [[ "$HEARTBEAT_ROLE_ARN" != "$expected" ]]; then
+            echo "::error::HEARTBEAT_ROLE_ARN is $(printf '%q' "$HEARTBEAT_ROLE_ARN"), not $expected"
+            exit 1
+          fi
+          account=${expected#arn:aws:iam::}
+          echo "accountId=${account%%:*}" >>"$GITHUB_OUTPUT"
+        env:
+          HEARTBEAT_ROLE_ARN: ${{ vars.HEARTBEAT_ROLE_ARN }}
+
+      # Credentials go to step outputs only, never to the job environment; only the metric step gets them.
+      # allowed-account-ids comes from the same ARN, the same as release.yml.
+      - name: Get AWS credentials
+        id: aws
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ vars.HEARTBEAT_ROLE_ARN }}
+          role-session-name: ascp-heartbeat-${{ github.run_id }}-${{ github.run_attempt }}
+          aws-region: us-west-2
+          allowed-account-ids: ${{ steps.role.outputs.accountId }}
+          mask-aws-account-id: false
+          output-credentials: true
+          output-env-credentials: false
+
+      # Stamped with the time build finished, so a re-run of an old run counts for its old date. CloudWatch refuses
+      # a point more than two weeks old.
+      - name: Send the metric
+        run: |
+          if [[ ! "$BUILT_AT" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]; then
+            echo "::error::builtAt from release.yml is $(printf '%q' "$BUILT_AT"), not YYYY-MM-DDTHH:MM:SSZ"
+            exit 1
+          fi
+          aws cloudwatch put-metric-data --region us-west-2 --namespace ASCP/ReleaseHeartbeat --metric-name GoodRun \
+            --value 1 --unit Count --timestamp "$BUILT_AT"
+          echo "sent GoodRun 1 at $BUILT_AT"
+        env:
+          AWS_ACCESS_KEY_ID: ${{ steps.aws.outputs.aws-access-key-id }}
+          AWS_SECRET_ACCESS_KEY: ${{ steps.aws.outputs.aws-secret-access-key }}
+          AWS_SESSION_TOKEN: ${{ steps.aws.outputs.aws-session-token }}
+          BUILT_AT: ${{ needs.release.outputs.builtAt }}

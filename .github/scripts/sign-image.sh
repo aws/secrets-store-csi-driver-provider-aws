@@ -13,8 +13,9 @@
 #   PUBLIC_REPO          public.ecr.aws/<namespace>/<name>; the production repo exactly when PRACTICE is false
 #   PRACTICE             true or false
 #   DIGEST               sha256:<64 hex>, the tested image index from the build job
-#   GITHUB_WORKFLOW_REF  set by GitHub: <owner>/<repo>/.github/workflows/release.yml@<ref>. A real run must be
-#                        release.yml on main
+#   JOB_WORKFLOW_REF     the step's job.workflow_ref: <owner>/<repo>/.github/workflows/release.yml@<ref>, the file the
+#                        job is defined in, also when another workflow calls release.yml (GITHUB_WORKFLOW_REF then
+#                        names the caller). A real run must be release.yml on main
 #   RUNNER_TEMP
 # sign only:
 #   AWS_RETRY_MODE, AWS_MAX_ATTEMPTS   must be set; the AWS CLI does the retries
@@ -111,20 +112,20 @@ sha256_of() {
 # --- inputs ------------------------------------------------------------------------------------------------------
 
 # Checks PUBLIC_REPO, PRACTICE, DIGEST and RUNNER_TEMP, and sets identity: the certificate identity a signature
-# from this run carries, https://github.com/<GITHUB_WORKFLOW_REF>.
+# from this run carries, https://github.com/<JOB_WORKFLOW_REF>.
 require_target() {
 	check_target || exit 1
-	require DIGEST RUNNER_TEMP GITHUB_WORKFLOW_REF
+	require DIGEST RUNNER_TEMP JOB_WORKFLOW_REF
 	if [[ ! "$DIGEST" =~ $DIGEST_RE ]]; then
 		fail "DIGEST $(printf '%q' "$DIGEST") is not sha256:<64 lowercase hex>"
 	fi
-	if [[ "$PRACTICE" == false && "$GITHUB_WORKFLOW_REF" != "$RELEASE_WORKFLOW@refs/heads/main" ]]; then
-		fail "a real run must be $RELEASE_WORKFLOW on main, not $(printf '%q' "$GITHUB_WORKFLOW_REF")"
+	if [[ "$PRACTICE" == false && "$JOB_WORKFLOW_REF" != "$RELEASE_WORKFLOW@refs/heads/main" ]]; then
+		fail "a real run must be $RELEASE_WORKFLOW on main, not $(printf '%q' "$JOB_WORKFLOW_REF")"
 	fi
-	if [[ ! "$GITHUB_WORKFLOW_REF" =~ $WORKFLOW_REF_RE ]]; then
-		fail "GITHUB_WORKFLOW_REF $(printf '%q' "$GITHUB_WORKFLOW_REF") is not $RELEASE_WORKFLOW on a branch"
+	if [[ ! "$JOB_WORKFLOW_REF" =~ $WORKFLOW_REF_RE ]]; then
+		fail "JOB_WORKFLOW_REF $(printf '%q' "$JOB_WORKFLOW_REF") is not $RELEASE_WORKFLOW on a branch"
 	fi
-	identity="https://github.com/$GITHUB_WORKFLOW_REF"
+	identity="https://github.com/$JOB_WORKFLOW_REF"
 }
 
 # Points cosign at a new, private DOCKER_CONFIG under RUNNER_TEMP, holding an empty config.json.
