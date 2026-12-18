@@ -93,23 +93,61 @@ echo "version=$version" >>"$GITHUB_OUTPUT"'
 	local job=heartbeat creds="Get AWS credentials"
 	expect_eq "$(hb_step $job "Check the role ARN" '.id')" role
 	expect_eq "$(hb_step $job "Check the role ARN" '.env | to_entries | map(.key + "=" + .value) | join(" ")')" \
-		'HEARTBEAT_ROLE_ARN=${{ vars.HEARTBEAT_ROLE_ARN }}'
+		'HEARTBEAT_ROLE_ARN=${{ vars.HEARTBEAT_ROLE_ARN }} STAGING_REGISTRY=${{ vars.STAGING_REGISTRY }}'
 	expect_eq "$(hb_step $job "$creds" '.with | to_entries | map(.key + ": " + (.value | tostring)) | join(", ")')" \
 		'role-to-assume: ${{ vars.HEARTBEAT_ROLE_ARN }}, role-session-name: ascp-heartbeat-${{ github.run_id }}-${{ github.run_attempt }}, aws-region: us-west-2, allowed-account-ids: ${{ steps.role.outputs.accountId }}, mask-aws-account-id: false, output-credentials: true, output-env-credentials: false'
 }
 
-@test "heartbeat: sends one GoodRun Count stamped with release.yml's builtAt" {
+# fake_today <YYYY-MM-DD N> : makes the metric step's date -u '+%F %u' (the date and the day of the week, 1 = Monday)
+# print this; any other date call runs GNU date (gdate on macOS), as on the runner.
+fake_today() {
+	FAKE_TODAY=$1
+	GNU_DATE=$(command -v gdate || command -v date)
+	export FAKE_TODAY GNU_DATE
+	date() { if [[ "$*" == "-u +%F %u" ]]; then echo "$FAKE_TODAY"; else "$GNU_DATE" "$@"; fi; }
+	export -f date
+}
+
+@test "heartbeat: sends one GoodRun Count, stamped when sent, for a build that finished this week" {
 	local job=heartbeat send="Send the metric"
 	expect_eq "$(hb_step $job "$send" '.env | to_entries | map(.key + "=" + .value) | join(" ")')" \
 		'AWS_ACCESS_KEY_ID=${{ steps.aws.outputs.aws-access-key-id }} AWS_SECRET_ACCESS_KEY=${{ steps.aws.outputs.aws-secret-access-key }} AWS_SESSION_TOKEN=${{ steps.aws.outputs.aws-session-token }} BUILT_AT=${{ needs.release.outputs.builtAt }} BUILD_ATTEMPT=${{ needs.release.outputs.buildAttempt }}'
 	expect_eq "$(hb_step $job "$send" '.run | test("[$][{][{]")')" false
-	# The call, run with a fake aws that prints its arguments.
+	# The call, run with a fake aws that prints its arguments, on a Thursday for a build at the start of its Monday.
 	aws() { echo "aws $*"; }
 	export -f aws
-	BUILD_ATTEMPT=1 BUILT_AT=2026-12-11T11:42:07Z run bash -eo pipefail -c "$(hb_step $job "$send" '.run')"
+	fake_today "2026-12-17 4"
+	BUILD_ATTEMPT=1 BUILT_AT=2026-12-14T00:00:00Z run bash -eo pipefail -c "$(hb_step $job "$send" '.run')"
 	expect_status 0
-	expect_eq "$output" "aws cloudwatch put-metric-data --region us-west-2 --namespace ASCP/ReleaseHeartbeat --metric-name GoodRun --value 1 --unit Count --timestamp 2026-12-11T11:42:07Z
-sent GoodRun 1 at 2026-12-11T11:42:07Z"
+	expect_eq "$output" "aws cloudwatch put-metric-data --region us-west-2 --namespace ASCP/ReleaseHeartbeat --metric-name GoodRun --value 1 --unit Count
+sent GoodRun 1 for the build that finished at 2026-12-14T00:00:00Z"
+}
+
+@test "heartbeat: a build from before this week (from Monday 00:00 UTC) fails before sending" {
+	local script
+	script=$(hb_step heartbeat "Send the metric" '.run')
+	aws() { echo "aws called"; }
+	export -f aws
+	# week_case <today> <builtAt> [<week start>] : given a week start, the build is before it and must be refused;
+	# otherwise it must be sent.
+	week_case() {
+		fake_today "$1"
+		BUILD_ATTEMPT=1 BUILT_AT=$2 run bash -eo pipefail -c "$script"
+		if [[ -n "${3:-}" ]]; then
+			expect_status 1
+			expect_eq "$output" "::error::build finished at $2, before this week (from $3): start a new run instead"
+		else
+			expect_status 0
+			expect_eq "${lines[0]}" "aws called"
+		fi
+	}
+	# A Thursday, a Monday (the scheduled run's day) and a Friday whose week began in the year before.
+	week_case "2026-12-17 4" 2026-12-13T23:59:59Z 2026-12-14T00:00:00Z
+	week_case "2026-12-17 4" 2026-12-08T11:42:07Z 2026-12-14T00:00:00Z
+	week_case "2026-12-14 1" 2026-12-13T23:59:59Z 2026-12-14T00:00:00Z
+	week_case "2026-12-14 1" 2026-12-14T10:17:00Z
+	week_case "2027-01-01 5" 2026-12-27T23:59:59Z 2026-12-28T00:00:00Z
+	week_case "2027-01-01 5" 2026-12-28T00:00:00Z
 }
 
 @test "heartbeat: a missing or badly formed builtAt fails before sending" {
@@ -138,12 +176,14 @@ sent GoodRun 1 at 2026-12-11T11:42:07Z"
 	done
 }
 
-# role_case <ARN> [<account>] : runs the role ARN check's run: text; given an account it must pass and write that
-# account ID, otherwise fail with the refusal line and write nothing.
+# role_case <ARN> [<account>] : runs the role ARN check's run: text, with STAGING_REGISTRY in $REGISTRY's account
+# (default 111122223333); given an account it must pass and write that account ID, otherwise fail with the refusal
+# line and write nothing.
 role_case() {
 	local out="$BATS_TEST_TMPDIR/github_output"
 	: >"$out"
-	HEARTBEAT_ROLE_ARN=$1 GITHUB_OUTPUT=$out run bash -eo pipefail -c "$(hb_step heartbeat "Check the role ARN" '.run')"
+	HEARTBEAT_ROLE_ARN=$1 STAGING_REGISTRY=${REGISTRY:-111122223333}.dkr.ecr.us-west-2.amazonaws.com GITHUB_OUTPUT=$out \
+		run bash -eo pipefail -c "$(hb_step heartbeat "Check the role ARN" '.run')"
 	if [[ -n "${2:-}" ]]; then
 		expect_status 0
 		expect_eq "$output" ""
@@ -159,7 +199,7 @@ role_case() {
 @test "heartbeat: the role ARN check accepts only an ARN naming the heartbeat role" {
 	local arn
 	role_case "$ROLE_ARN" 111122223333
-	role_case arn:aws:iam::444455556666:role/ASCPHeartbeatRole 444455556666
+	REGISTRY=444455556666 role_case arn:aws:iam::444455556666:role/ASCPHeartbeatRole 444455556666
 	# Another role (the integration test account's), a wrong partition, a role path, a longer name, the name in lower
 	# case, 11 and 13 digits, letters in the account, a leading or trailing space, a newline after it, and empty.
 	for arn in arn:aws:iam::444455556666:role/GithubActionsRole arn:aws-cn:iam::111122223333:role/ASCPHeartbeatRole \
@@ -168,6 +208,20 @@ role_case() {
 		arn:aws:iam::1111222233334:role/ASCPHeartbeatRole arn:aws:iam::11112222333a:role/ASCPHeartbeatRole \
 		" $ROLE_ARN" "$ROLE_ARN " "$ROLE_ARN"$'\n' ""; do
 		role_case "$arn"
+	done
+}
+
+@test "heartbeat: the role ARN check refuses a heartbeat role outside the STAGING_REGISTRY account" {
+	local registry out="$BATS_TEST_TMPDIR/github_output"
+	# Another account, an empty or missing variable, and a registry with no dots.
+	for registry in 444455556666.dkr.ecr.us-west-2.amazonaws.com "" 444455556666; do
+		: >"$out"
+		HEARTBEAT_ROLE_ARN=$ROLE_ARN STAGING_REGISTRY=$registry GITHUB_OUTPUT=$out \
+			run bash -eo pipefail -c "$(hb_step heartbeat "Check the role ARN" '.run')"
+		expect_status 1
+		expect_eq "$output" \
+			"::error::HEARTBEAT_ROLE_ARN is in account 111122223333, not the account of STAGING_REGISTRY ($(printf '%q' "$registry"))"
+		expect_eq "$(cat "$out")" ""
 	done
 }
 

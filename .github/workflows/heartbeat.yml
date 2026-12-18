@@ -13,12 +13,13 @@ name: Release heartbeat
 # To pause it: gh workflow disable heartbeat.yml (and enable to turn it back on).
 #
 # Re-runs: after a flaky test, use "Re-run failed jobs" or start a new run (Run workflow). "Re-run failed jobs"
-# keeps the first build and its outputs, so the metric goes out if the run then passes. The data point carries the
-# time build finished (release.yml's builtAt), not the time it is sent, so it counts for the week of that build: a
-# retry in the same week counts, a re-run of an older week's run doesn't count for this week.
+# keeps the first build and its outputs, so the metric goes out if the run then passes. The metric step sends only
+# for a build that finished this calendar week (release.yml's builtAt) and stamps the point with the time it is sent:
+# a retry in the same week counts at once, a re-run of an older week's run is refused.
 # A re-run that builds again ("Re-run all jobs", or a re-run after build failed) never sends the metric: the metric
-# step refuses any build that isn't the run's first attempt. Such a re-run uses the run's original commit, and the
-# publish job refuses its new build anyway, because the run's rehearsal tags already point at the first one.
+# step refuses any build that isn't the run's first attempt. Such a re-run uses the run's original commit, and once
+# the first attempt published, the publish job also refuses its new build, because the run's rehearsal tags already
+# point at the first one.
 
 on:
   schedule:
@@ -101,8 +102,8 @@ jobs:
             monitoring.us-west-2.amazonaws.com:443
             *.actions.githubusercontent.com:443
 
-      # The ARN must name the heartbeat role (no path, exact case), so a wrong variable can't send the metric with
-      # any other role.
+      # The ARN must name the heartbeat role (no path, exact case) in the practice staging account (the account of
+      # STAGING_REGISTRY), so a wrong variable can't send the metric with any other role or to any other account.
       - name: Check the role ARN
         id: role
         run: |
@@ -110,9 +111,14 @@ jobs:
             echo "::error::HEARTBEAT_ROLE_ARN is $(printf '%q' "$HEARTBEAT_ROLE_ARN"), not arn:aws:iam::<account>:role/ASCPHeartbeatRole"
             exit 1
           fi
+          if [[ "${BASH_REMATCH[1]}" != "${STAGING_REGISTRY%%.*}" ]]; then
+            echo "::error::HEARTBEAT_ROLE_ARN is in account ${BASH_REMATCH[1]}, not the account of STAGING_REGISTRY ($(printf '%q' "$STAGING_REGISTRY"))"
+            exit 1
+          fi
           echo "accountId=${BASH_REMATCH[1]}" >>"$GITHUB_OUTPUT"
         env:
           HEARTBEAT_ROLE_ARN: ${{ vars.HEARTBEAT_ROLE_ARN }}
+          STAGING_REGISTRY: ${{ vars.STAGING_REGISTRY }}
 
       # Credentials go to step outputs only, never to the job environment; only the metric step gets them.
       # allowed-account-ids comes from the same ARN, the same as release.yml.
@@ -128,8 +134,9 @@ jobs:
           output-credentials: true
           output-env-credentials: false
 
-      # Stamped with the time build finished, so a re-run of an old run counts for its old date. CloudWatch refuses
-      # a point more than two weeks old. Only the run's first build counts (see the top of this file).
+      # Only the run's first build counts (see the top of this file), and only if it finished this calendar week
+      # (from Monday 00:00 UTC). The point gets the time it is sent, not the build time: CloudWatch can take up to
+      # 48 hours to show a point stamped 24 hours or more in the past, so a backdated point could miss the alarm.
       - name: Send the metric
         run: |
           if [[ "$BUILD_ATTEMPT" != 1 ]]; then
@@ -140,9 +147,15 @@ jobs:
             echo "::error::builtAt from release.yml is $(printf '%q' "$BUILT_AT"), not YYYY-MM-DDTHH:MM:SSZ"
             exit 1
           fi
+          today=$(date -u '+%F %u') # the date and the day of the week, 1 = Monday
+          week_start=$(date -u -d "${today% *} -$((${today#* } - 1)) days" +%Y-%m-%dT00:00:00Z)
+          if [[ "$BUILT_AT" < "$week_start" ]]; then
+            echo "::error::build finished at $BUILT_AT, before this week (from $week_start): start a new run instead"
+            exit 1
+          fi
           aws cloudwatch put-metric-data --region us-west-2 --namespace ASCP/ReleaseHeartbeat --metric-name GoodRun \
-            --value 1 --unit Count --timestamp "$BUILT_AT"
-          echo "sent GoodRun 1 at $BUILT_AT"
+            --value 1 --unit Count
+          echo "sent GoodRun 1 for the build that finished at $BUILT_AT"
         env:
           AWS_ACCESS_KEY_ID: ${{ steps.aws.outputs.aws-access-key-id }}
           AWS_SECRET_ACCESS_KEY: ${{ steps.aws.outputs.aws-secret-access-key }}

@@ -83,7 +83,7 @@ on:
         required: true
         type: string
       practice:
-        description: 'Practice run: uses the version already on main and tags rehearsal-<run id>-testing. Untick for a real release.'
+        description: 'Practice run: uses the version already on main and tags rehearsal-<run id>-testing. Set false for a real release.'
         type: boolean
         default: true
     secrets:
