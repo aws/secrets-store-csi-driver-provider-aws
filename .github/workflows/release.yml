@@ -98,6 +98,9 @@ on:
       builtAt:
         description: 'When build finished (UTC, YYYY-MM-DDTHH:MM:SSZ); a re-run that keeps the build keeps it too'
         value: ${{ jobs.build.outputs.builtAt }}
+      buildAttempt:
+        description: 'The run attempt build ran in; a re-run that keeps the build keeps it too'
+        value: ${{ jobs.build.outputs.buildAttempt }}
 
 run-name: Release ${{ inputs.version }}${{ inputs.practice && ' (practice)' || '' }}
 
@@ -185,6 +188,7 @@ jobs:
       # The version tag name: X.Y.Z, or rehearsal-<run id> in a practice run.
       stageTag: ${{ steps.tags.outputs.stageTag }}
       builtAt: ${{ steps.built.outputs.builtAt }}
+      buildAttempt: ${{ github.run_attempt }}
     steps:
       # This job can get AWS credentials, so it may only reach these hosts. The staging registry is this run's
       # environment's (real or practice). *.actions.githubusercontent.com is GitHub's own (the OIDC token host

@@ -828,12 +828,13 @@ Check no newer release is published, Point the alias tags at the tested image, R
 	expect_eq "$(yq_step $job "$check" '.env.JOB_WORKFLOW_REF')" '${{ job.workflow_ref }}'
 }
 
-@test "release.yml: hands the heartbeat build's finish time and verify-alias-tags' result" {
+@test "release.yml: hands the heartbeat build's finish time and attempt and verify-alias-tags' result" {
 	expect_eq "$(yq '.on.workflow_call.outputs | to_entries | map(.key + ": " + .value.value) | join(", ")' "$RELEASE")" \
-		'verified: ${{ jobs.verify-alias-tags.outputs.verified }}, builtAt: ${{ jobs.build.outputs.builtAt }}'
+		'verified: ${{ jobs.verify-alias-tags.outputs.verified }}, builtAt: ${{ jobs.build.outputs.builtAt }}, buildAttempt: ${{ jobs.build.outputs.buildAttempt }}'
 	expect_eq "$(yq_job verify-alias-tags '.outputs | to_entries | map(.key + ": " + .value) | join(", ")')" \
 		'verified: ${{ steps.verified.outputs.verified }}'
 	expect_eq "$(yq_job build '.outputs.builtAt')" '${{ steps.built.outputs.builtAt }}'
+	expect_eq "$(yq_job build '.outputs.buildAttempt')" '${{ github.run_attempt }}'
 	# Each is the job's last step, with no if:, so it is written only once every step before it passed.
 	expect_eq "$(yq_job verify-alias-tags '.steps[-1] | .id + " " + .run + " " + (has("if") | tostring)')" \
 		'verified echo "verified=true" >>"$GITHUB_OUTPUT" false'

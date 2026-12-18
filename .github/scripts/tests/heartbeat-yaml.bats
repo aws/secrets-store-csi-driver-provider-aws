@@ -7,7 +7,7 @@ load test_helper
 
 HEARTBEAT="$REAL_REPO/.github/workflows/heartbeat.yml"
 RELEASE="$REAL_REPO/.github/workflows/release.yml"
-ROLE_ARN=arn:aws:iam::737638948107:role/ASCPHeartbeatRole
+ROLE_ARN=arn:aws:iam::111122223333:role/ASCPHeartbeatRole
 
 setup() {
 	common_setup
@@ -41,8 +41,10 @@ hb_step() {
 	local job=version
 	expect_eq "$(hb_job $job '.if')" "github.repository == 'aws/secrets-store-csi-driver-provider-aws'"
 	expect_eq "$(hb_job $job '.["runs-on"]')" ubuntu-24.04
+	expect_eq "$(hb_job $job '.["timeout-minutes"]')" 5
 	expect_eq "$(hb_job $job '.permissions | to_entries | map(.key + ": " + .value) | join(", ")')" "contents: read"
 	expect_eq "$(hb_job $job '[.steps[].name] | join(", ")')" "Harden Runner, Checkout, Read the chart version"
+	expect_eq "$(hb_step $job "Harden Runner" '.with["egress-policy"]')" audit
 	expect_eq "$(hb_step $job Checkout '.with["persist-credentials"]')" false
 	expect_eq "$(hb_job $job '.outputs.version')" '${{ steps.read.outputs.version }}'
 	expect_eq "$(hb_step $job "Read the chart version" '.id')" read
@@ -61,8 +63,9 @@ echo "version=$version" >>"$GITHUB_OUTPUT"'
 	# Exactly these 2 secrets, by name (`secrets: inherit` is a string, so yq fails and the check does too).
 	expect_eq "$(hb_job $job '.secrets | to_entries | map(.key + "=" + .value) | join(" ")')" \
 		'ROLE_ARN=${{ secrets.ROLE_ARN }} POD_IDENTITY_ROLE_ARN=${{ secrets.POD_IDENTITY_ROLE_ARN }}'
+	# release.yml's jobs' rights, bump-manifest-pr's writes included (that job runs in real runs only).
 	expect_eq "$(hb_job $job '.permissions | to_entries | map(.key + ": " + .value) | join(", ")')" \
-		"contents: read, id-token: write, packages: read"
+		"contents: write, id-token: write, packages: read, pull-requests: write"
 	# The secrets release.yml takes from a caller are the ones passed here.
 	expect_eq "$(yq '.on.workflow_call.secrets | keys | join(" ")' "$RELEASE")" "ROLE_ARN POD_IDENTITY_ROLE_ARN"
 }
@@ -73,6 +76,7 @@ echo "version=$version" >>"$GITHUB_OUTPUT"'
 	expect_eq "$(hb_job $job '.if')" "needs.release.outputs.verified == 'true'"
 	expect_eq "$(hb_job $job '.environment')" practice
 	expect_eq "$(hb_job $job '.["runs-on"]')" ubuntu-24.04
+	expect_eq "$(hb_job $job '.["timeout-minutes"]')" 10
 	expect_eq "$(hb_job $job '.permissions | to_entries | map(.key + ": " + .value) | join(", ")')" "id-token: write"
 	expect_eq "$(hb_job $job '.env | to_entries | map(.key + "=" + .value) | join(" ")')" \
 		"AWS_RETRY_MODE=standard AWS_MAX_ATTEMPTS=5"
@@ -97,12 +101,12 @@ echo "version=$version" >>"$GITHUB_OUTPUT"'
 @test "heartbeat: sends one GoodRun Count stamped with release.yml's builtAt" {
 	local job=heartbeat send="Send the metric"
 	expect_eq "$(hb_step $job "$send" '.env | to_entries | map(.key + "=" + .value) | join(" ")')" \
-		'AWS_ACCESS_KEY_ID=${{ steps.aws.outputs.aws-access-key-id }} AWS_SECRET_ACCESS_KEY=${{ steps.aws.outputs.aws-secret-access-key }} AWS_SESSION_TOKEN=${{ steps.aws.outputs.aws-session-token }} BUILT_AT=${{ needs.release.outputs.builtAt }}'
+		'AWS_ACCESS_KEY_ID=${{ steps.aws.outputs.aws-access-key-id }} AWS_SECRET_ACCESS_KEY=${{ steps.aws.outputs.aws-secret-access-key }} AWS_SESSION_TOKEN=${{ steps.aws.outputs.aws-session-token }} BUILT_AT=${{ needs.release.outputs.builtAt }} BUILD_ATTEMPT=${{ needs.release.outputs.buildAttempt }}'
 	expect_eq "$(hb_step $job "$send" '.run | test("[$][{][{]")')" false
 	# The call, run with a fake aws that prints its arguments.
 	aws() { echo "aws $*"; }
 	export -f aws
-	BUILT_AT=2026-12-11T11:42:07Z run bash -eo pipefail -c "$(hb_step $job "$send" '.run')"
+	BUILD_ATTEMPT=1 BUILT_AT=2026-12-11T11:42:07Z run bash -eo pipefail -c "$(hb_step $job "$send" '.run')"
 	expect_status 0
 	expect_eq "$output" "aws cloudwatch put-metric-data --region us-west-2 --namespace ASCP/ReleaseHeartbeat --metric-name GoodRun --value 1 --unit Count --timestamp 2026-12-11T11:42:07Z
 sent GoodRun 1 at 2026-12-11T11:42:07Z"
@@ -115,40 +119,55 @@ sent GoodRun 1 at 2026-12-11T11:42:07Z"
 	export -f aws
 	for value in "" 2026-12-11 "2026-12-11 11:42:07Z" 2026-12-11T11:42:07 2026-12-11T11:42:07+00:00 \
 		2026-12-11T11:42:07.5Z x2026-12-11T11:42:07Z; do
-		BUILT_AT=$value run bash -eo pipefail -c "$script"
+		BUILD_ATTEMPT=1 BUILT_AT=$value run bash -eo pipefail -c "$script"
 		expect_status 1
 		expect_eq "$output" "::error::builtAt from release.yml is $(printf '%q' "$value"), not YYYY-MM-DDTHH:MM:SSZ"
 	done
 }
 
-# role_case <ARN> [<refusal line>] : runs the role ARN check's run: text; with no refusal it must pass and write the
-# account ID, otherwise fail with exactly that line and write nothing.
+@test "heartbeat: a build from a later attempt of the run fails before sending" {
+	local value script
+	script=$(hb_step heartbeat "Send the metric" '.run')
+	aws() { echo "aws called"; }
+	export -f aws
+	# A re-run that built again, then a missing, padded or odd value.
+	for value in 2 3 "" 01 " 1" "1 " x; do
+		BUILD_ATTEMPT=$value BUILT_AT=2026-12-11T11:42:07Z run bash -eo pipefail -c "$script"
+		expect_status 1
+		expect_eq "$output" "::error::build ran in attempt $(printf '%q' "$value") of this run, not 1: start a new run instead"
+	done
+}
+
+# role_case <ARN> [<account>] : runs the role ARN check's run: text; given an account it must pass and write that
+# account ID, otherwise fail with the refusal line and write nothing.
 role_case() {
 	local out="$BATS_TEST_TMPDIR/github_output"
 	: >"$out"
 	HEARTBEAT_ROLE_ARN=$1 GITHUB_OUTPUT=$out run bash -eo pipefail -c "$(hb_step heartbeat "Check the role ARN" '.run')"
-	if [[ -z "${2:-}" ]]; then
+	if [[ -n "${2:-}" ]]; then
 		expect_status 0
 		expect_eq "$output" ""
-		expect_eq "$(cat "$out")" "accountId=737638948107"
+		expect_eq "$(cat "$out")" "accountId=$2"
 	else
 		expect_status 1
-		expect_eq "$output" "$2"
+		expect_eq "$output" \
+			"::error::HEARTBEAT_ROLE_ARN is $(printf '%q' "$1"), not arn:aws:iam::<account>:role/ASCPHeartbeatRole"
 		expect_eq "$(cat "$out")" ""
 	fi
 }
 
-@test "heartbeat: the role ARN check accepts only the heartbeat role in the practice staging account" {
+@test "heartbeat: the role ARN check accepts only an ARN naming the heartbeat role" {
 	local arn
-	role_case "$ROLE_ARN"
-	expect_eq "$(hb_step heartbeat "Check the role ARN" '.run | test("expected=arn:aws:iam::737638948107:role/ASCPHeartbeatRole\n")')" true
-	# A role named like the integration test account's, which trusts every run of this repo, then a wrong account, a
-	# wrong partition, a role path, a longer name, the name in lower case, a leading space and empty.
-	for arn in arn:aws:iam::444455556666:role/GithubActionsRole arn:aws:iam::111122223333:role/ASCPHeartbeatRole \
-		arn:aws-cn:iam::737638948107:role/ASCPHeartbeatRole arn:aws:iam::737638948107:role/ci/ASCPHeartbeatRole \
-		arn:aws:iam::737638948107:role/ASCPHeartbeatRoleX arn:aws:iam::737638948107:role/ascpheartbeatrole \
-		" $ROLE_ARN" ""; do
-		role_case "$arn" "::error::HEARTBEAT_ROLE_ARN is $(printf '%q' "$arn"), not $ROLE_ARN"
+	role_case "$ROLE_ARN" 111122223333
+	role_case arn:aws:iam::444455556666:role/ASCPHeartbeatRole 444455556666
+	# Another role (the integration test account's), a wrong partition, a role path, a longer name, the name in lower
+	# case, 11 and 13 digits, letters in the account, a leading or trailing space, a newline after it, and empty.
+	for arn in arn:aws:iam::444455556666:role/GithubActionsRole arn:aws-cn:iam::111122223333:role/ASCPHeartbeatRole \
+		arn:aws:iam::111122223333:role/ci/ASCPHeartbeatRole arn:aws:iam::111122223333:role/ASCPHeartbeatRoleX \
+		arn:aws:iam::111122223333:role/ascpheartbeatrole arn:aws:iam::11112222333:role/ASCPHeartbeatRole \
+		arn:aws:iam::1111222233334:role/ASCPHeartbeatRole arn:aws:iam::11112222333a:role/ASCPHeartbeatRole \
+		" $ROLE_ARN" "$ROLE_ARN " "$ROLE_ARN"$'\n' ""; do
+		role_case "$arn"
 	done
 }
 

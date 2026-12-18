@@ -12,13 +12,13 @@ name: Release heartbeat
 # can be delayed or dropped. The alarm is ASCPReleaseHeartbeatMissing, in the practice staging account, us-west-2.
 # To pause it: gh workflow disable heartbeat.yml (and enable to turn it back on).
 #
-# Re-runs: a re-run of a failed run sends the metric if it then passes. The data point carries the time build
-# finished (release.yml's builtAt), not the time it is sent, so any partial re-run ("Re-run failed jobs", or only
-# the metric job) counts for the week of that build: a retry in the same week counts, a re-run of an older week's run
-# doesn't count for this week.
-# "Re-run all jobs" doesn't give a fresh run either: it uses the run's original commit, and the publish job refuses
-# the new build because the run's rehearsal tags already point at the first one. To retry, start a new run (Run
-# workflow).
+# Re-runs: after a flaky test, use "Re-run failed jobs" or start a new run (Run workflow). "Re-run failed jobs"
+# keeps the first build and its outputs, so the metric goes out if the run then passes. The data point carries the
+# time build finished (release.yml's builtAt), not the time it is sent, so it counts for the week of that build: a
+# retry in the same week counts, a re-run of an older week's run doesn't count for this week.
+# A re-run that builds again ("Re-run all jobs", or a re-run after build failed) never sends the metric: the metric
+# step refuses any build that isn't the run's first attempt. Such a re-run uses the run's original commit, and the
+# publish job refuses its new build anyway, because the run's rehearsal tags already point at the first one.
 
 on:
   schedule:
@@ -61,11 +61,13 @@ jobs:
     name: Practice release
     needs: version
     uses: $/.github/workflows/release.yml
-    # What release.yml's jobs ask for; a called workflow can only keep or lower these.
+    # What release.yml's jobs ask for; a called workflow can only keep or lower these. The write rights are for
+    # bump-manifest-pr, which runs in real runs only, so a practice run never uses them.
     permissions:
-      contents: read
+      contents: write
       id-token: write
       packages: read
+      pull-requests: write
     with:
       version: ${{ needs.version.outputs.version }}
       practice: true
@@ -99,18 +101,16 @@ jobs:
             monitoring.us-west-2.amazonaws.com:443
             *.actions.githubusercontent.com:443
 
-      # The integration test account's role trusts every run of this repo, so a wrong ARN could log in there. Only
-      # the heartbeat role, in the practice staging account, is accepted.
+      # The ARN must name the heartbeat role (no path, exact case), so a wrong variable can't send the metric with
+      # any other role.
       - name: Check the role ARN
         id: role
         run: |
-          expected=arn:aws:iam::737638948107:role/ASCPHeartbeatRole
-          if [[ "$HEARTBEAT_ROLE_ARN" != "$expected" ]]; then
-            echo "::error::HEARTBEAT_ROLE_ARN is $(printf '%q' "$HEARTBEAT_ROLE_ARN"), not $expected"
+          if [[ ! "$HEARTBEAT_ROLE_ARN" =~ ^arn:aws:iam::([0-9]{12}):role/ASCPHeartbeatRole$ ]]; then
+            echo "::error::HEARTBEAT_ROLE_ARN is $(printf '%q' "$HEARTBEAT_ROLE_ARN"), not arn:aws:iam::<account>:role/ASCPHeartbeatRole"
             exit 1
           fi
-          account=${expected#arn:aws:iam::}
-          echo "accountId=${account%%:*}" >>"$GITHUB_OUTPUT"
+          echo "accountId=${BASH_REMATCH[1]}" >>"$GITHUB_OUTPUT"
         env:
           HEARTBEAT_ROLE_ARN: ${{ vars.HEARTBEAT_ROLE_ARN }}
 
@@ -129,9 +129,13 @@ jobs:
           output-env-credentials: false
 
       # Stamped with the time build finished, so a re-run of an old run counts for its old date. CloudWatch refuses
-      # a point more than two weeks old.
+      # a point more than two weeks old. Only the run's first build counts (see the top of this file).
       - name: Send the metric
         run: |
+          if [[ "$BUILD_ATTEMPT" != 1 ]]; then
+            echo "::error::build ran in attempt $(printf '%q' "$BUILD_ATTEMPT") of this run, not 1: start a new run instead"
+            exit 1
+          fi
           if [[ ! "$BUILT_AT" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]; then
             echo "::error::builtAt from release.yml is $(printf '%q' "$BUILT_AT"), not YYYY-MM-DDTHH:MM:SSZ"
             exit 1
@@ -144,3 +148,4 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ steps.aws.outputs.aws-secret-access-key }}
           AWS_SESSION_TOKEN: ${{ steps.aws.outputs.aws-session-token }}
           BUILT_AT: ${{ needs.release.outputs.builtAt }}
+          BUILD_ATTEMPT: ${{ needs.release.outputs.buildAttempt }}
