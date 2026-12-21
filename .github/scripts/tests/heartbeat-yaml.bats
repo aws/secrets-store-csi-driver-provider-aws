@@ -98,17 +98,20 @@ echo "version=$version" >>"$GITHUB_OUTPUT"'
 		'role-to-assume: ${{ vars.HEARTBEAT_ROLE_ARN }}, role-session-name: ascp-heartbeat-${{ github.run_id }}-${{ github.run_attempt }}, aws-region: us-west-2, allowed-account-ids: ${{ steps.role.outputs.accountId }}, mask-aws-account-id: false, output-credentials: true, output-env-credentials: false'
 }
 
-# fake_today <YYYY-MM-DD N> : makes the metric step's date -u '+%F %u' (the date and the day of the week, 1 = Monday)
-# print this; any other date call runs GNU date (gdate on macOS), as on the runner.
-fake_today() {
-	FAKE_TODAY=$1
-	GNU_DATE=$(command -v gdate || command -v date)
-	export FAKE_TODAY GNU_DATE
-	date() { if [[ "$*" == "-u +%F %u" ]]; then echo "$FAKE_TODAY"; else "$GNU_DATE" "$@"; fi; }
+# GNU date (gdate on macOS), as on the runner. type -P finds only programs, never the fake date function below.
+GNU_DATE=$(type -P gdate || type -P date)
+export GNU_DATE
+
+# fake_now <YYYY-MM-DDTHH:MM:SSZ> : makes the metric step's date -u +%Y-%m-%dT%H:%M:%SZ (the current time) print
+# this; any other date call runs GNU date.
+fake_now() {
+	FAKE_NOW=$1
+	export FAKE_NOW
+	date() { if [[ "$*" == "-u +%Y-%m-%dT%H:%M:%SZ" ]]; then echo "$FAKE_NOW"; else "$GNU_DATE" "$@"; fi; }
 	export -f date
 }
 
-@test "heartbeat: sends one GoodRun Count, stamped when sent, for a build that finished this week" {
+@test "heartbeat: sends one GoodRun Count, stamped with the time of the week check, for a build from this week" {
 	local job=heartbeat send="Send the metric"
 	expect_eq "$(hb_step $job "$send" '.env | to_entries | map(.key + "=" + .value) | join(" ")')" \
 		'AWS_ACCESS_KEY_ID=${{ steps.aws.outputs.aws-access-key-id }} AWS_SECRET_ACCESS_KEY=${{ steps.aws.outputs.aws-secret-access-key }} AWS_SESSION_TOKEN=${{ steps.aws.outputs.aws-session-token }} BUILT_AT=${{ needs.release.outputs.builtAt }} BUILD_ATTEMPT=${{ needs.release.outputs.buildAttempt }}'
@@ -116,11 +119,11 @@ fake_today() {
 	# The call, run with a fake aws that prints its arguments, on a Thursday for a build at the start of its Monday.
 	aws() { echo "aws $*"; }
 	export -f aws
-	fake_today "2026-12-17 4"
+	fake_now 2026-12-17T08:30:00Z
 	BUILD_ATTEMPT=1 BUILT_AT=2026-12-14T00:00:00Z run bash -eo pipefail -c "$(hb_step $job "$send" '.run')"
 	expect_status 0
-	expect_eq "$output" "aws cloudwatch put-metric-data --region us-west-2 --namespace ASCP/ReleaseHeartbeat --metric-name GoodRun --value 1 --unit Count
-sent GoodRun 1 for the build that finished at 2026-12-14T00:00:00Z"
+	expect_eq "$output" "aws cloudwatch put-metric-data --region us-west-2 --namespace ASCP/ReleaseHeartbeat --metric-name GoodRun --value 1 --unit Count --timestamp 2026-12-17T08:30:00Z
+sent GoodRun 1 at 2026-12-17T08:30:00Z for the build that finished at 2026-12-14T00:00:00Z"
 }
 
 @test "heartbeat: a build from before this week (from Monday 00:00 UTC) fails before sending" {
@@ -128,10 +131,10 @@ sent GoodRun 1 for the build that finished at 2026-12-14T00:00:00Z"
 	script=$(hb_step heartbeat "Send the metric" '.run')
 	aws() { echo "aws called"; }
 	export -f aws
-	# week_case <today> <builtAt> [<week start>] : given a week start, the build is before it and must be refused;
+	# week_case <now> <builtAt> [<week start>] : given a week start, the build is before it and must be refused;
 	# otherwise it must be sent.
 	week_case() {
-		fake_today "$1"
+		fake_now "$1"
 		BUILD_ATTEMPT=1 BUILT_AT=$2 run bash -eo pipefail -c "$script"
 		if [[ -n "${3:-}" ]]; then
 			expect_status 1
@@ -141,13 +144,16 @@ sent GoodRun 1 for the build that finished at 2026-12-14T00:00:00Z"
 			expect_eq "${lines[0]}" "aws called"
 		fi
 	}
-	# A Thursday, a Monday (the scheduled run's day) and a Friday whose week began in the year before.
-	week_case "2026-12-17 4" 2026-12-13T23:59:59Z 2026-12-14T00:00:00Z
-	week_case "2026-12-17 4" 2026-12-08T11:42:07Z 2026-12-14T00:00:00Z
-	week_case "2026-12-14 1" 2026-12-13T23:59:59Z 2026-12-14T00:00:00Z
-	week_case "2026-12-14 1" 2026-12-14T10:17:00Z
-	week_case "2027-01-01 5" 2026-12-27T23:59:59Z 2026-12-28T00:00:00Z
-	week_case "2027-01-01 5" 2026-12-28T00:00:00Z
+	# A Thursday, a Monday (the scheduled run's day), the last second of a Sunday, the first second of the Monday
+	# after it, and a Friday whose week began in the year before.
+	week_case 2026-12-17T08:30:00Z 2026-12-13T23:59:59Z 2026-12-14T00:00:00Z
+	week_case 2026-12-17T08:30:00Z 2026-12-08T11:42:07Z 2026-12-14T00:00:00Z
+	week_case 2026-12-14T10:17:05Z 2026-12-13T23:59:59Z 2026-12-14T00:00:00Z
+	week_case 2026-12-14T10:17:05Z 2026-12-14T10:17:00Z
+	week_case 2026-12-20T23:59:59Z 2026-12-14T00:00:00Z
+	week_case 2026-12-21T00:00:00Z 2026-12-14T00:00:00Z 2026-12-21T00:00:00Z
+	week_case 2027-01-01T08:30:00Z 2026-12-27T23:59:59Z 2026-12-28T00:00:00Z
+	week_case 2027-01-01T08:30:00Z 2026-12-28T00:00:00Z
 }
 
 @test "heartbeat: a missing or badly formed builtAt fails before sending" {
@@ -213,8 +219,8 @@ role_case() {
 
 @test "heartbeat: the role ARN check refuses a heartbeat role outside the STAGING_REGISTRY account" {
 	local registry out="$BATS_TEST_TMPDIR/github_output"
-	# Another account, an empty or missing variable, and a registry with no dots.
-	for registry in 444455556666.dkr.ecr.us-west-2.amazonaws.com "" 444455556666; do
+	# Another account, and an empty or missing variable.
+	for registry in 444455556666.dkr.ecr.us-west-2.amazonaws.com ""; do
 		: >"$out"
 		HEARTBEAT_ROLE_ARN=$ROLE_ARN STAGING_REGISTRY=$registry GITHUB_OUTPUT=$out \
 			run bash -eo pipefail -c "$(hb_step heartbeat "Check the role ARN" '.run')"

@@ -135,8 +135,9 @@ jobs:
           output-env-credentials: false
 
       # Only the run's first build counts (see the top of this file), and only if it finished this calendar week
-      # (from Monday 00:00 UTC). The point gets the time it is sent, not the build time: CloudWatch can take up to
+      # (from Monday 00:00 UTC). The point gets the time of that check, not the build time: CloudWatch can take up to
       # 48 hours to show a point stamped 24 hours or more in the past, so a backdated point could miss the alarm.
+      # The same time is used for both, so a send that arrives after Monday 00:00 still counts for the week checked.
       - name: Send the metric
         run: |
           if [[ "$BUILD_ATTEMPT" != 1 ]]; then
@@ -147,15 +148,16 @@ jobs:
             echo "::error::builtAt from release.yml is $(printf '%q' "$BUILT_AT"), not YYYY-MM-DDTHH:MM:SSZ"
             exit 1
           fi
-          today=$(date -u '+%F %u') # the date and the day of the week, 1 = Monday
-          week_start=$(date -u -d "${today% *} -$((${today#* } - 1)) days" +%Y-%m-%dT00:00:00Z)
+          now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          day=$(date -u -d "$now" +%u) # 1 = Monday
+          week_start=$(date -u -d "${now%T*} -$((day - 1)) days" +%Y-%m-%dT00:00:00Z)
           if [[ "$BUILT_AT" < "$week_start" ]]; then
             echo "::error::build finished at $BUILT_AT, before this week (from $week_start): start a new run instead"
             exit 1
           fi
           aws cloudwatch put-metric-data --region us-west-2 --namespace ASCP/ReleaseHeartbeat --metric-name GoodRun \
-            --value 1 --unit Count
-          echo "sent GoodRun 1 for the build that finished at $BUILT_AT"
+            --value 1 --unit Count --timestamp "$now"
+          echo "sent GoodRun 1 at $now for the build that finished at $BUILT_AT"
         env:
           AWS_ACCESS_KEY_ID: ${{ steps.aws.outputs.aws-access-key-id }}
           AWS_SECRET_ACCESS_KEY: ${{ steps.aws.outputs.aws-secret-access-key }}
