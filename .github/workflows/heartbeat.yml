@@ -14,12 +14,12 @@ name: Release heartbeat
 #
 # Re-runs: after a flaky test, use "Re-run failed jobs" or start a new run (Run workflow). "Re-run failed jobs"
 # keeps the first build and its outputs, so the metric goes out if the run then passes. The metric step sends only
-# for a build that finished this calendar week (release.yml's builtAt) and stamps the point with the time it is sent:
-# a retry in the same week counts at once, a re-run of an older week's run is refused.
-# A re-run that builds again ("Re-run all jobs", or a re-run after build failed) never sends the metric: the metric
-# step refuses any build that isn't the run's first attempt. Such a re-run uses the run's original commit, and once
-# the first attempt published, the publish job also refuses its new build, because the run's rehearsal tags already
-# point at the first one.
+# for a build that finished this calendar week (release.yml's builtAt) and stamps the point with the time of that
+# check: a retry in the same week counts at once, a re-run of an older week's run is refused.
+# A re-run that runs build ("Re-run all jobs", or a re-run after build failed or never ran) never sends the metric:
+# the metric step refuses any build that isn't the run's first attempt. Such a re-run uses the run's original commit,
+# and once the first attempt published, the publish job also refuses its new build, because the run's rehearsal tags
+# already point at the first one.
 
 on:
   schedule:
