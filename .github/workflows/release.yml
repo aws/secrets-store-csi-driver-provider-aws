@@ -17,6 +17,11 @@ name: Release
 # approval in the prod environment, writes the public version tags, and, after a second approval, the alias tags.
 # Both staging repos, the real one and the practice one, delete every image after 88 days.
 #
+# Two ways in: started by hand on main, or called by the release heartbeat (heartbeat.yml on main, practice runs
+# only), which runs a practice release every week. The first step checks which of the two started the run and stops
+# anything else. A called run signs as release.yml, the same as a run started by hand, and hands the heartbeat when
+# build finished and whether every check passed.
+#
 # One real run at a time and one practice run at a time (the release-image-real and release-image-practice
 # concurrency groups): a real run waiting for its approval makes later real runs wait, but not practice runs.
 # A practice run fails at check-fresh if a real run publishes a higher version while it runs; start a new practice
@@ -69,6 +74,33 @@ on:
         description: 'Practice run: uses the version already on main and tags rehearsal-<run id>-testing. Untick for a real release.'
         type: boolean
         default: true
+  # The same inputs, for the release heartbeat (heartbeat.yml). The secrets apply only to calls; a run started by
+  # hand reads the repo secrets.
+  workflow_call:
+    inputs:
+      version:
+        description: 'Version to release, e.g. 3.1.5 (no "v"). For a practice run, the version already on main.'
+        required: true
+        type: string
+      practice:
+        description: 'Practice run: uses the version already on main and tags rehearsal-<run id>-testing. Set false for a real release.'
+        type: boolean
+        default: true
+    secrets:
+      ROLE_ARN:
+        required: true
+      POD_IDENTITY_ROLE_ARN:
+        required: true
+    outputs:
+      verified:
+        description: 'true once verify-alias-tags passed, so a run whose jobs were skipped does not count'
+        value: ${{ jobs.verify-alias-tags.outputs.verified }}
+      builtAt:
+        description: 'When build finished (UTC, YYYY-MM-DDTHH:MM:SSZ); a re-run that keeps the build keeps it too'
+        value: ${{ jobs.build.outputs.builtAt }}
+      buildAttempt:
+        description: 'The run attempt build ran in; a re-run that keeps the build keeps it too'
+        value: ${{ jobs.build.outputs.buildAttempt }}
 
 run-name: Release ${{ inputs.version }}${{ inputs.practice && ' (practice)' || '' }}
 
@@ -93,6 +125,27 @@ jobs:
         uses: step-security/harden-runner@9af89fc71515a100421586dfdb3dc9c984fbf411 # v2.19.4
         with:
           egress-policy: audit
+
+      # Before checkout, so no file from a caller's repo runs first. In a called run the github context is the
+      # caller's, so WORKFLOW_REF names the file that started the run. Every other job needs this one.
+      - name: Check what started the run
+        run: |
+          echo "started by $WORKFLOW_REF ($EVENT_NAME); this job is in $JOB_WORKFLOW_REF"
+          ours=aws/secrets-store-csi-driver-provider-aws/.github/workflows
+          if [[ "$EVENT_NAME" == workflow_dispatch && "$WORKFLOW_REF" == "$ours/release.yml@refs/heads/main" ]]; then
+            exit 0
+          fi
+          if [[ "$WORKFLOW_REF" == "$ours/heartbeat.yml@refs/heads/main" && "$PRACTICE" == true &&
+            ("$EVENT_NAME" == schedule || "$EVENT_NAME" == workflow_dispatch) ]]; then
+            exit 0
+          fi
+          echo "::error::$WORKFLOW_REF ($EVENT_NAME) may not start this workflow: only release.yml by hand, or heartbeat.yml for a practice run, on main"
+          exit 1
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          JOB_WORKFLOW_REF: ${{ job.workflow_ref }}
+          PRACTICE: ${{ inputs.practice }}
 
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -134,6 +187,8 @@ jobs:
       testingTag: ${{ steps.tags.outputs.testingTag }}
       # The version tag name: X.Y.Z, or rehearsal-<run id> in a practice run.
       stageTag: ${{ steps.tags.outputs.stageTag }}
+      builtAt: ${{ steps.built.outputs.builtAt }}
+      buildAttempt: ${{ github.run_attempt }}
     steps:
       # This job can get AWS credentials, so it may only reach these hosts. The staging registry is this run's
       # environment's (real or practice). *.actions.githubusercontent.com is GitHub's own (the OIDC token host
@@ -276,6 +331,11 @@ jobs:
           VERSION: ${{ inputs.version }}
           PRACTICE: ${{ inputs.practice }}
           TESTING_TAG: ${{ steps.tags.outputs.testingTag }}
+
+      # For the release heartbeat's metric: the time this build finished. A re-run that keeps this build keeps it.
+      - name: Record when the build finished
+        id: built
+        run: echo "builtAt=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >>"$GITHUB_OUTPUT"
 
   integ:
     name: Integration tests
@@ -427,7 +487,8 @@ jobs:
 
       # Signed before any version tag points at it, so a failed signing leaves no public tag on an unsigned image.
       # Keyless: cosign signs with this job's GitHub OIDC token (the job's id-token: write), and the publish role's
-      # keys only log it in to push the signature next to the image.
+      # keys only log it in to push the signature next to the image. The identity is the file this job is in
+      # (job.workflow_ref), release.yml also when the heartbeat calls it.
       - name: Sign the tested image
         run: bash .github/scripts/sign-image.sh sign
         env:
@@ -437,6 +498,7 @@ jobs:
           PUBLIC_REPO: ${{ vars.PUBLIC_REPO }}
           PRACTICE: ${{ inputs.practice }}
           DIGEST: ${{ needs.build.outputs.digest }}
+          JOB_WORKFLOW_REF: ${{ job.workflow_ref }}
 
       # Only after the signing. The image is already in the public repo, so this needs no staging keys.
       - name: Point the version tags at the signed image
@@ -647,6 +709,8 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+    outputs:
+      verified: ${{ steps.verified.outputs.verified }}
     steps:
       - name: Harden Runner
         uses: step-security/harden-runner@9af89fc71515a100421586dfdb3dc9c984fbf411 # v2.19.4
@@ -692,6 +756,13 @@ jobs:
           PUBLIC_REPO: ${{ needs.publish-version-tags.outputs.publicRepo }}
           PRACTICE: ${{ inputs.practice }}
           DIGEST: ${{ needs.build.outputs.digest }}
+          JOB_WORKFLOW_REF: ${{ job.workflow_ref }}
+
+      # Last: the release heartbeat sends its metric only when this is true, as a called run whose jobs were skipped
+      # still ends green.
+      - name: Record that every check passed
+        id: verified
+        run: echo "verified=true" >>"$GITHUB_OUTPUT"
 
   # Real runs only, once every alias serves the new image: a pull request that points the raw install manifest
   # (served straight from main) at the new version. Nothing here merges it: main's rules need human approvals.
