@@ -1,2 +1,11 @@
 README.md @ecraw-amzn
 * @aws/aws-secrets-manager-pr-br
+
+# Changes to the release workflows, their scripts and the CODEOWNERS files
+# need a review from this smaller group. The last matching line wins, so
+# these lines must stay below the catch-all above.
+/.github/workflows/ @reyhankoyun @ThirdEyeSqueegee @derik01 @sylvie7788
+/.github/scripts/ @reyhankoyun @ThirdEyeSqueegee @derik01 @sylvie7788
+/CODEOWNERS @reyhankoyun @ThirdEyeSqueegee @derik01 @sylvie7788
+/.github/CODEOWNERS @reyhankoyun @ThirdEyeSqueegee @derik01 @sylvie7788
+/docs/CODEOWNERS @reyhankoyun @ThirdEyeSqueegee @derik01 @sylvie7788
