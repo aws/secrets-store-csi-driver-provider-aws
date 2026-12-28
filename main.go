@@ -68,6 +68,25 @@ func createSocket(endpoint string) (net.Listener, error) {
 	return listener, nil
 }
 
+// initKlogFlags registers klog flags and configures the new klog behavior
+// (klog v2.140.0+) so that -stderrthreshold is honored even when
+// -logtostderr=true. Without this, all log levels go to stderr causing INFO
+// messages to be treated as errors by log aggregators.
+// See: https://github.com/kubernetes/klog/issues/212
+func initKlogFlags() {
+	klog.InitFlags(nil)
+	if err := flag.Set("legacy_stderr_threshold_behavior", "false"); err != nil {
+		klog.ErrorS(err, "failed to set legacy_stderr_threshold_behavior flag")
+	}
+	if err := flag.Set("stderrthreshold", "INFO"); err != nil {
+		klog.ErrorS(err, "failed to set stderrthreshold flag")
+	}
+}
+
+func init() {
+	initKlogFlags()
+}
+
 // Main entry point for the Secret Store CSI driver AWS provider. This main
 // rountine starts up the gRPC server that will listen for incoming mount
 // requests.
